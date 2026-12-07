@@ -16,6 +16,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.EmojiEmotions
 import androidx.compose.material.icons.filled.MoreVert
@@ -99,6 +100,7 @@ fun RosterScreen(engine: LanEngine, onOpenChat: (String, String) -> Unit) {
     val unread by engine.unreadCounts.collectAsState()
 
     var showSettings by remember { mutableStateOf(false) }
+    var showAddIp by remember { mutableStateOf(false) }
     var showStatusMenu by remember { mutableStateOf(false) }
     var currentStatus by remember { mutableStateOf(engine.status) }
     var searchQuery by remember { mutableStateOf("") }
@@ -159,6 +161,9 @@ fun RosterScreen(engine: LanEngine, onOpenChat: (String, String) -> Unit) {
                                 )
                             }
                         }
+                    }
+                    IconButton(onClick = { showAddIp = true }) {
+                        Icon(Icons.Default.Add, contentDescription = "Add PC IP", tint = Color(0xFF38BDF8))
                     }
                     IconButton(onClick = { showSettings = true }) {
                         Icon(Icons.Default.MoreVert, contentDescription = "Settings", tint = Color(0xFFCBD5E1))
@@ -267,6 +272,46 @@ fun RosterScreen(engine: LanEngine, onOpenChat: (String, String) -> Unit) {
                 }
             }
         }
+    }
+
+    if (showAddIp) {
+        var ipText by remember { mutableStateOf("172.16.12.6") }
+        var testStatus by remember { mutableStateOf("") }
+
+        AlertDialog(
+            onDismissRequest = { showAddIp = false },
+            title = { Text("Add PC IP (Cross-Subnet)") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Enter one or more Windows PC IPs (comma-separated) when Wi-Fi is on a different subnet:",
+                        fontSize = 12.sp,
+                        color = Color(0xFF94A3B8)
+                    )
+                    OutlinedTextField(
+                        value = ipText,
+                        onValueChange = { ipText = it },
+                        label = { Text("Station IP(s)") },
+                        placeholder = { Text("172.16.12.6, 172.16.12.7") },
+                        singleLine = false
+                    )
+                    if (testStatus.isNotEmpty()) {
+                        Text(testStatus, fontSize = 12.sp, color = Color(0xFF38BDF8))
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    testStatus = "Testing TCP 37021..."
+                    engine.addManualStationIps(ipText) { res ->
+                        testStatus = res
+                    }
+                }) { Text("Connect") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddIp = false }) { Text("Close") }
+            }
+        )
     }
 
     if (showSettings) {

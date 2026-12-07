@@ -48,6 +48,8 @@ class LanEngine(private val context: Context) {
     var status: String = prefs.getString("status", "Available") ?: "Available"
         private set
 
+    private val manualIps: MutableSet<String> = prefs.getStringSet("manual_ips", emptySet())?.toMutableSet() ?: mutableSetOf()
+
     private val crypto = CryptoManager(passphrase)
     private var multicastLock: WifiManager.MulticastLock? = null
     private var udpSocket: DatagramSocket? = null
@@ -100,6 +102,14 @@ class LanEngine(private val context: Context) {
             }
         } catch (_: Exception) {}
 
+        // Seed saved cross-subnet manual IPs so they appear and get probed immediately
+        for (ip in manualIps) {
+            if (!peerMap.containsKey(ip)) {
+                peerMap[ip] = PeerStation(ip = ip, user = ip, desk = "Remote Subnet", isOnline = false)
+            }
+        }
+        emitPeers()
+
         jobs += scope.launch { udpListenLoop() }
         jobs += scope.launch { tcpListenLoop() }
         jobs += scope.launch { beaconLoop() }
@@ -139,6 +149,33 @@ class LanEngine(private val context: Context) {
 
     fun clearUnread(channelId: String) {
         _unreadCounts.update { it - channelId }
+    }
+
+    fun addManualStationIps(rawIps: String, onResult: (String) -> Unit) {
+        val ips = rawIps.split(",", ";", " ", "\n")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && it != _localIp.value }
+        if (ips.isEmpty()) {
+            onResult("Enter at least one valid IP (e.g. 172.16.12.6)")
+            return
+        }
+        manualIps.addAll(ips)
+        prefs.edit().putStringSet("manual_ips", manualIps.toSet()).apply()
+
+        scope.launch {
+            val results = mutableListOf<String>()
+            for (ip in ips) {
+                if (!peerMap.containsKey(ip)) {
+                    peerMap[ip] = PeerStation(ip = ip, user = ip, desk = "Remote Subnet", isOnline = false)
+                }
+                val ok = probeSinglePeerTcp(ip)
+                results += if (ok) "✅ $ip connected" else "❌ $ip unreachable (check router/firewall port 37021)"
+            }
+            emitPeers()
+            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                onResult(results.joinToString("\n"))
+            }
+        }
     }
 
     fun sendChatMessage(channelId: String, text: String) {
@@ -221,7 +258,7 @@ class LanEngine(private val context: Context) {
             put("version", APP_VERSION)
         }.toString().toByteArray(Charsets.UTF_8)
 
-        val targets = (getBroadcastTargets() + peerMap.keys).toSet()
+        val targets = (getBroadcastTargets() + peerMap.keys + manualIps).toSet()
         for (target in targets) {
             if (target == myIp || target == "127.0.0.1") continue
             try {
@@ -230,35 +267,45 @@ class LanEngine(private val context: Context) {
         }
     }
 
+    private fun probeSinglePeerTcp(ip: String): Boolean {
+        return try {
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress(ip, TCP_PORT), 2000)
+                sock.soTimeout = 2000
+                val probe = crypto.encryptJson(JSONObject().apply {
+                    put("type", "HEARTBEAT")
+                    put("user", username)
+                    put("desk", desk)
+                    put("status", status)
+                    put("version", APP_VERSION)
+                })
+                writeFrame(DataOutputStream(sock.getOutputStream()), probe)
+                val respBytes = readFrame(DataInputStream(sock.getInputStream()))
+                val resp = crypto.decryptJson(respBytes)
+                if (resp.optString("type") == "HEARTBEAT_ACK") {
+                    upsertPeer(
+                        ip = ip,
+                        user = resp.optString("user", peerMap[ip]?.user ?: ip),
+                        desk = resp.optString("desk", peerMap[ip]?.desk ?: "Station"),
+                        status = resp.optString("status", "Available"),
+                        version = resp.optString("version", APP_VERSION)
+                    )
+                    return true
+                }
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun probeOfflinePeersTcp() {
         val myIp = _localIp.value
-        for ((ip, peer) in peerMap) {
-            if (peer.isOnline || ip == myIp) continue
-            try {
-                Socket().use { sock ->
-                    sock.connect(InetSocketAddress(ip, TCP_PORT), 1200)
-                    sock.soTimeout = 1500
-                    val probe = crypto.encryptJson(JSONObject().apply {
-                        put("type", "HEARTBEAT")
-                        put("user", username)
-                        put("desk", desk)
-                        put("status", status)
-                        put("version", APP_VERSION)
-                    })
-                    writeFrame(DataOutputStream(sock.getOutputStream()), probe)
-                    val respBytes = readFrame(DataInputStream(sock.getInputStream()))
-                    val resp = crypto.decryptJson(respBytes)
-                    if (resp.optString("type") == "HEARTBEAT_ACK") {
-                        upsertPeer(
-                            ip = ip,
-                            user = resp.optString("user", peer.user),
-                            desk = resp.optString("desk", peer.desk),
-                            status = resp.optString("status", "Available"),
-                            version = resp.optString("version", APP_VERSION)
-                        )
-                    }
-                }
-            } catch (_: Exception) {}
+        val candidates = (peerMap.keys + manualIps).toSet()
+        for (ip in candidates) {
+            val peer = peerMap[ip]
+            if (ip == myIp || (peer != null && peer.isOnline)) continue
+            probeSinglePeerTcp(ip)
         }
     }
 
