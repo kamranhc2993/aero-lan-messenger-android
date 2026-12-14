@@ -775,7 +775,12 @@ class LanEngine(private val context: Context) {
         while (running.get() && scope.isActive) {
             try {
                 val pkt = DatagramPacket(buf, buf.size)
-                udpSocket?.receive(pkt) ?: run { delay(1000); continue }
+                val sock = udpSocket
+                if (sock == null) {
+                    delay(1000)
+                    continue
+                }
+                sock.receive(pkt)
                 val senderIp = pkt.address.hostAddress ?: continue
                 if (senderIp == _localIp.value || senderIp.startsWith("127.")) continue
                 val data = pkt.data.copyOfRange(0, pkt.length)
@@ -837,7 +842,12 @@ class LanEngine(private val context: Context) {
     private suspend fun tcpListenLoop() {
         while (running.get() && scope.isActive) {
             try {
-                val client = tcpServer?.accept() ?: run { delay(1000); continue }
+                val srv = tcpServer
+                if (srv == null) {
+                    delay(1000)
+                    continue
+                }
+                val client = srv.accept()
                 scope.launch { handleTcpClient(client) }
             } catch (_: Exception) {
                 if (!running.get()) break
