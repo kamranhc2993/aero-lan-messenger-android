@@ -8,9 +8,15 @@ data class PeerStation(
     val user: String,
     val desk: String,
     val status: String = "Available",
-    val version: String = "1.6.2",
+    val version: String = "1.7.0",
     val lastSeenMs: Long = System.currentTimeMillis(),
     val isOnline: Boolean = true
+)
+
+data class GroupChannel(
+    val id: String,
+    val name: String,
+    val members: List<String>
 )
 
 data class ChatMessage(
@@ -20,7 +26,10 @@ data class ChatMessage(
     val content: String,
     val timestampMs: Long = System.currentTimeMillis(),
     val isMe: Boolean,
-    val isBroadcast: Boolean = false
+    val isBroadcast: Boolean = false,
+    val msgType: String = "text", // "text", "file", "voice"
+    val filePath: String? = null,
+    val fileSizeBytes: Long = 0L
 )
 
 data class AppSettings(
@@ -32,7 +41,20 @@ data class AppSettings(
     val soundAlerts: Boolean = true,
     val speakerphoneByDefault: Boolean = true,
     val autoAcceptScreenShare: Boolean = false,
-    val autoReconnect: Boolean = true
+    val autoReconnect: Boolean = true,
+    val licenseKey: String = "",
+    val licenseTier: String = "Free / Trial",
+    val updateUrl: String = "http://172.16.12.6:37022/android_version.json"
+)
+
+data class UpdateState(
+    val checking: Boolean = false,
+    val availableVersion: String? = null,
+    val releaseNotes: String = "",
+    val downloadUrl: String = "",
+    val downloading: Boolean = false,
+    val progress: Int = 0,
+    val statusText: String = ""
 )
 
 data class VoiceCallState(

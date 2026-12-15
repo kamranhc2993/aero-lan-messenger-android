@@ -2,14 +2,22 @@ package com.aero.lanmessenger
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
+import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.net.Uri
 import android.net.wifi.WifiManager
+import android.os.Build
+import android.provider.OpenableColumns
+import android.util.Base64
+import android.webkit.MimeTypeMap
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,16 +31,25 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.HttpURLConnection
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -41,9 +58,10 @@ class LanEngine(private val context: Context) {
     companion object {
         const val UDP_PORT = 37020
         const val TCP_PORT = 37021
-        const val APP_VERSION = "1.6.2"
+        const val APP_VERSION = "1.7.0"
         private const val PREFS_NAME = "aero_lan_prefs"
         private const val HISTORY_KEY = "chat_history_json"
+        private const val GROUPS_KEY = "groups_json"
         private const val MAX_FRAME_SIZE = 32 * 1024 * 1024
         private const val SAMPLE_RATE = 16000
     }
@@ -69,12 +87,16 @@ class LanEngine(private val context: Context) {
     private var jobs = mutableListOf<Job>()
 
     private val peerMap = ConcurrentHashMap<String, PeerStation>()
+    private val groupMap = ConcurrentHashMap<String, GroupChannel>()
 
     private val _localIp = MutableStateFlow(resolveLocalIp())
     val localIp: StateFlow<String> = _localIp.asStateFlow()
 
     private val _peers = MutableStateFlow<List<PeerStation>>(emptyList())
     val peers: StateFlow<List<PeerStation>> = _peers.asStateFlow()
+
+    private val _groups = MutableStateFlow<List<GroupChannel>>(emptyList())
+    val groups: StateFlow<List<GroupChannel>> = _groups.asStateFlow()
 
     private val _messages = MutableStateFlow<Map<String, List<ChatMessage>>>(loadChatHistory())
     val messages: StateFlow<Map<String, List<ChatMessage>>> = _messages.asStateFlow()
@@ -88,8 +110,14 @@ class LanEngine(private val context: Context) {
     private val _screenShare = MutableStateFlow(ScreenShareState())
     val screenShare: StateFlow<ScreenShareState> = _screenShare.asStateFlow()
 
+    private val _updateState = MutableStateFlow(UpdateState())
+    val updateState: StateFlow<UpdateState> = _updateState.asStateFlow()
+
     @Volatile
     var activeChannelId: String? = null
+
+    @Volatile
+    var onNotifyMessage: ((channelId: String, title: String, body: String) -> Unit)? = null
 
     // Active Voice Call state
     @Volatile private var activeCallSocket: Socket? = null
@@ -103,9 +131,17 @@ class LanEngine(private val context: Context) {
     private val screenRunning = AtomicBoolean(false)
     private val screenSendLock = Any()
 
+    // Voice Note recording
+    private val voiceNoteRecording = AtomicBoolean(false)
+    private var voiceNoteBuffer: ByteArrayOutputStream? = null
+
+    init {
+        loadGroups()
+    }
+
     private fun loadSettings(): AppSettings {
         return AppSettings(
-            username = prefs.getString("username", android.os.Build.MODEL ?: "Android User") ?: "Android User",
+            username = prefs.getString("username", Build.MODEL ?: "Android User") ?: "Android User",
             desk = prefs.getString("desk", "Mobile Station") ?: "Mobile Station",
             passphrase = prefs.getString("passphrase", "AeroNetworkSecret") ?: "AeroNetworkSecret",
             status = prefs.getString("status", "Available") ?: "Available",
@@ -113,7 +149,11 @@ class LanEngine(private val context: Context) {
             soundAlerts = prefs.getBoolean("sound_alerts", true),
             speakerphoneByDefault = prefs.getBoolean("speakerphone_default", true),
             autoAcceptScreenShare = prefs.getBoolean("auto_accept_screen", false),
-            autoReconnect = prefs.getBoolean("auto_reconnect", true)
+            autoReconnect = prefs.getBoolean("auto_reconnect", true),
+            licenseKey = prefs.getString("license_key", "") ?: "",
+            licenseTier = prefs.getString("license_tier", "Free / Trial") ?: "Free / Trial",
+            updateUrl = prefs.getString("update_url", "http://172.16.12.6:37022/android_version.json")
+                ?: "http://172.16.12.6:37022/android_version.json"
         )
     }
 
@@ -121,7 +161,8 @@ class LanEngine(private val context: Context) {
         val clean = newSettings.copy(
             username = newSettings.username.ifBlank { "Android User" },
             desk = newSettings.desk.ifBlank { "Mobile Station" },
-            passphrase = newSettings.passphrase.ifBlank { "AeroNetworkSecret" }
+            passphrase = newSettings.passphrase.ifBlank { "AeroNetworkSecret" },
+            updateUrl = newSettings.updateUrl.ifBlank { "http://172.16.12.6:37022/android_version.json" }
         )
         _settings.value = clean
         crypto.setPassphrase(clean.passphrase)
@@ -135,20 +176,152 @@ class LanEngine(private val context: Context) {
             .putBoolean("speakerphone_default", clean.speakerphoneByDefault)
             .putBoolean("auto_accept_screen", clean.autoAcceptScreenShare)
             .putBoolean("auto_reconnect", clean.autoReconnect)
+            .putString("license_key", clean.licenseKey)
+            .putString("license_tier", clean.licenseTier)
+            .putString("update_url", clean.updateUrl)
             .apply()
         scope.launch { sendPresenceBeacon() }
     }
 
-    fun updateProfile(newUser: String, newDesk: String, newPassphrase: String, newStatus: String) {
-        updateSettings(
-            _settings.value.copy(
-                username = newUser,
-                desk = newDesk,
-                passphrase = newPassphrase,
-                status = newStatus
-            )
-        )
+    // ==================== LICENSING ====================
+
+    fun isLicensed(): Boolean = _settings.value.licenseKey.isNotBlank()
+
+    fun validateAndActivateLicense(rawKey: String): Pair<Boolean, String> {
+        val key = rawKey.trim().uppercase(Locale.US)
+        val tier = when {
+            key.startsWith("AERO-CORP-") && key.length >= 18 -> "Corporate Master"
+            key.startsWith("AERO-ENT-") && key.length >= 16 -> "Enterprise"
+            key.startsWith("AERO-STD-") && key.length >= 16 -> "Standard Pro"
+            else -> null
+        } ?: return false to "Invalid key format. Expected AERO-STD-..., AERO-ENT-..., or AERO-CORP-..."
+
+        updateSettings(_settings.value.copy(licenseKey = key, licenseTier = tier))
+        return true to "Activated: $tier"
     }
+
+    fun deactivateLicense() {
+        updateSettings(_settings.value.copy(licenseKey = "", licenseTier = "Free / Trial"))
+    }
+
+    // ==================== AUTO-UPDATES ====================
+
+    fun checkForUpdates() {
+        val urlStr = _settings.value.updateUrl.trim()
+        if (urlStr.isEmpty()) {
+            _updateState.value = UpdateState(statusText = "Update URL is empty.")
+            return
+        }
+        _updateState.value = UpdateState(checking = true, statusText = "Checking for updates...")
+        scope.launch {
+            try {
+                val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 5000
+                    readTimeout = 5000
+                }
+                val body = conn.inputStream.bufferedReader().readText()
+                conn.disconnect()
+                val json = JSONObject(body)
+                val remoteVer = json.optString("version", APP_VERSION)
+                val notes = json.optString("release_notes", "New update available.")
+                val dlUrl = json.optString("download_url", "")
+                if (isNewerVersion(remoteVer, APP_VERSION) && dlUrl.isNotBlank()) {
+                    _updateState.value = UpdateState(
+                        checking = false,
+                        availableVersion = remoteVer,
+                        releaseNotes = notes,
+                        downloadUrl = dlUrl,
+                        statusText = "Update v$remoteVer available!"
+                    )
+                } else {
+                    _updateState.value = UpdateState(
+                        checking = false,
+                        statusText = "You are up to date (v$APP_VERSION)."
+                    )
+                }
+            } catch (e: Exception) {
+                _updateState.value = UpdateState(
+                    checking = false,
+                    statusText = "Update check failed: ${e.message ?: "Network error"}"
+                )
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val dlUrl = _updateState.value.downloadUrl
+        if (dlUrl.isBlank()) return
+        _updateState.update { it.copy(downloading = true, progress = 0, statusText = "Downloading APK...") }
+        scope.launch {
+            try {
+                val conn = (URL(dlUrl).openConnection() as HttpURLConnection).apply {
+                    connectTimeout = 8000
+                    readTimeout = 20000
+                }
+                val total = conn.contentLength.coerceAtLeast(1)
+                val apkFile = File(context.cacheDir, "aero_update.apk")
+                conn.inputStream.use { input ->
+                    FileOutputStream(apkFile).use { output ->
+                        val buf = ByteArray(8192)
+                        var downloaded = 0L
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            output.write(buf, 0, n)
+                            downloaded += n
+                            val pct = ((downloaded * 100) / total).toInt().coerceIn(0, 100)
+                            _updateState.update { it.copy(progress = pct) }
+                        }
+                    }
+                }
+                conn.disconnect()
+                _updateState.update { it.copy(downloading = false, progress = 100, statusText = "Launching installer...") }
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", apkFile)
+                val intent = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                context.startActivity(intent)
+            } catch (e: Exception) {
+                _updateState.update {
+                    it.copy(downloading = false, statusText = "Download failed: ${e.message ?: "Error"}")
+                }
+            }
+        }
+    }
+
+    private fun isNewerVersion(remote: String, local: String): Boolean {
+        val r = remote.split(".").mapNotNull { it.toIntOrNull() }
+        val l = local.split(".").mapNotNull { it.toIntOrNull() }
+        val maxLen = maxOf(r.size, l.size)
+        for (i in 0 until maxLen) {
+            val rv = r.getOrElse(i) { 0 }
+            val lv = l.getOrElse(i) { 0 }
+            if (rv > lv) return true
+            if (rv < lv) return false
+        }
+        return false
+    }
+
+    // ==================== QR QUICK-SETUP ====================
+
+    fun applyQrConfig(raw: String): String {
+        return try {
+            val json = JSONObject(raw.trim())
+            val pass = json.optString("passphrase", passphrase)
+            val ip = json.optString("ip", "")
+            val upd = json.optString("update_url", _settings.value.updateUrl)
+            updateSettings(_settings.value.copy(passphrase = pass, updateUrl = upd))
+            if (ip.isNotBlank()) {
+                addManualStationIps(ip) {}
+            }
+            "Applied QR setup (Passphrase updated${if (ip.isNotBlank()) ", added $ip" else ""})."
+        } catch (_: Exception) {
+            "Invalid QR code format."
+        }
+    }
+
+    // ==================== LIFECYCLE & NETWORK ====================
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
@@ -237,6 +410,24 @@ class LanEngine(private val context: Context) {
         saveChatHistory()
     }
 
+    fun exportTranscript(channelId: String): File? {
+        return try {
+            val list = _messages.value[channelId].orEmpty()
+            val out = File(context.cacheDir, "aero_chat_${channelId.replace(".", "_")}.txt")
+            val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+            val sb = StringBuilder()
+            sb.append("Aero LAN Messenger Transcript ($channelId)\n")
+            sb.append("========================================\n\n")
+            for (m in list) {
+                sb.append("[${fmt.format(Date(m.timestampMs))}] ${if (m.isMe) "Me" else m.sender}: ${m.content}\n")
+            }
+            out.writeText(sb.toString())
+            out
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun addManualStationIps(rawIps: String, onResult: (String) -> Unit) {
         val ips = rawIps.split(",", ";", " ", "\n")
             .map { it.trim() }
@@ -264,11 +455,37 @@ class LanEngine(private val context: Context) {
         }
     }
 
+    // ==================== GROUPS & MESSAGING ====================
+
+    fun createGroup(name: String, memberIps: List<String>) {
+        val cleanName = name.trim().ifEmpty { "Team Group" }
+        val gid = "group_${UUID.randomUUID().toString().take(8)}"
+        val allMembers = (memberIps + _localIp.value).distinct()
+        val grp = GroupChannel(id = gid, name = cleanName, members = allMembers)
+        groupMap[gid] = grp
+        saveGroups()
+        emitGroups()
+
+        scope.launch {
+            val enc = crypto.encryptJson(JSONObject().apply {
+                put("type", "GROUP_CREATE")
+                put("group_id", gid)
+                put("group_name", cleanName)
+                put("members", JSONArray(allMembers))
+                put("sender", username)
+            })
+            for (ip in memberIps) {
+                if (ip != _localIp.value) sendTcpFrameWithRetry(ip, enc)
+            }
+        }
+    }
+
     fun sendChatMessage(channelId: String, text: String) {
         val clean = text.trim()
         if (clean.isEmpty()) return
 
         val isBroadcast = (channelId == "all")
+        val group = groupMap[channelId]
         val tsSec = System.currentTimeMillis() / 1000.0
         val msg = ChatMessage(
             channelId = channelId,
@@ -281,6 +498,22 @@ class LanEngine(private val context: Context) {
         appendMessage(channelId, msg)
 
         scope.launch {
+            if (group != null) {
+                val enc = crypto.encryptJson(JSONObject().apply {
+                    put("type", "GROUP_MSG")
+                    put("group_id", group.id)
+                    put("group_name", group.name)
+                    put("sender", username)
+                    put("desk", desk)
+                    put("content", clean)
+                    put("timestamp", tsSec)
+                })
+                for (ip in group.members) {
+                    if (ip != _localIp.value) sendTcpFrameWithRetry(ip, enc)
+                }
+                return@launch
+            }
+
             val payloadJson = JSONObject().apply {
                 put("type", if (isBroadcast) "BROADCAST" else "CHAT")
                 put("sender", username)
@@ -305,13 +538,167 @@ class LanEngine(private val context: Context) {
             } else {
                 val tcpOk = sendTcpFrameWithRetry(channelId, encrypted)
                 if (!tcpOk) {
-                    // Robust UDP fallback if TCP 37021 is temporarily unreachable
                     try {
                         udpSocket?.send(DatagramPacket(encrypted, encrypted.size, InetAddress.getByName(channelId), UDP_PORT))
                     } catch (_: Exception) {}
                 }
             }
         }
+    }
+
+    // ==================== FILE & PHOTO SHARING ====================
+
+    fun sendFile(channelId: String, uri: Uri) {
+        if (channelId == "all" || groupMap.containsKey(channelId)) return
+        scope.launch {
+            try {
+                val cr = context.contentResolver
+                var fileName = "file_${System.currentTimeMillis()}"
+                cr.query(uri, null, null, null, null)?.use { cursor ->
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0 && cursor.moveToFirst()) {
+                        fileName = cursor.getString(idx) ?: fileName
+                    }
+                }
+                val bytes = cr.openInputStream(uri)?.use { it.readBytes() } ?: return@launch
+                if (bytes.size > 20 * 1024 * 1024) return@launch
+
+                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+                val enc = crypto.encryptJson(JSONObject().apply {
+                    put("type", "FILE_OFFER")
+                    put("sender", username)
+                    put("desk", desk)
+                    put("filename", fileName)
+                    put("filesize", bytes.size)
+                    put("data", b64)
+                    put("timestamp", System.currentTimeMillis() / 1000.0)
+                })
+                val ok = sendTcpFrameWithRetry(channelId, enc)
+                if (ok) {
+                    appendMessage(
+                        channelId,
+                        ChatMessage(
+                            channelId = channelId,
+                            sender = username,
+                            content = "📎 Sent file: $fileName (${bytes.size / 1024} KB)",
+                            isMe = true,
+                            msgType = "file",
+                            fileSizeBytes = bytes.size.toLong()
+                        )
+                    )
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun openReceivedFile(path: String) {
+        try {
+            val file = File(path)
+            if (!file.exists()) return
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val ext = file.extension.lowercase(Locale.US)
+            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(intent)
+        } catch (_: Exception) {}
+    }
+
+    // ==================== VOICE NOTES ====================
+
+    @SuppressLint("MissingPermission")
+    fun startVoiceNoteRecording() {
+        if (voiceNoteRecording.get()) return
+        voiceNoteRecording.set(true)
+        voiceNoteBuffer = ByteArrayOutputStream()
+        scope.launch {
+            val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT).coerceAtLeast(1280)
+            val rec = try {
+                AudioRecord(MediaRecorder.AudioSource.MIC, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf)
+            } catch (_: Exception) { null }
+            try {
+                rec?.startRecording()
+                val buf = ByteArray(1280)
+                while (voiceNoteRecording.get()) {
+                    val n = rec?.read(buf, 0, buf.size) ?: -1
+                    if (n > 0) voiceNoteBuffer?.write(buf, 0, n)
+                }
+            } catch (_: Exception) {
+            } finally {
+                try { rec?.stop(); rec?.release() } catch (_: Exception) {}
+            }
+        }
+    }
+
+    fun stopAndSendVoiceNote(channelId: String) {
+        if (!voiceNoteRecording.compareAndSet(true, false)) return
+        val pcm = voiceNoteBuffer?.toByteArray() ?: return
+        voiceNoteBuffer = null
+        if (pcm.size < 1600) return
+
+        val wav = pcmToWav(pcm, SAMPLE_RATE)
+        val durationSec = pcm.size.toDouble() / (SAMPLE_RATE * 2)
+        scope.launch {
+            val dir = File(context.filesDir, "received_files").apply { mkdirs() }
+            val localFile = File(dir, "vn_${System.currentTimeMillis()}.wav").apply { writeBytes(wav) }
+            val b64 = Base64.encodeToString(wav, Base64.NO_WRAP)
+            val enc = crypto.encryptJson(JSONObject().apply {
+                put("type", "VOICE_MEMO")
+                put("sender", username)
+                put("desk", desk)
+                put("duration", durationSec)
+                put("audio", b64)
+                put("timestamp", System.currentTimeMillis() / 1000.0)
+            })
+            if (channelId == "all") {
+                peerMap.keys.forEach { ip -> if (ip != _localIp.value) sendTcpFrameWithRetry(ip, enc) }
+            } else {
+                sendTcpFrameWithRetry(channelId, enc)
+            }
+            appendMessage(
+                channelId,
+                ChatMessage(
+                    channelId = channelId,
+                    sender = username,
+                    content = "🎙️ Voice Note (${String.format(Locale.US, "%.1fs", durationSec)})",
+                    isMe = true,
+                    msgType = "voice",
+                    filePath = localFile.absolutePath
+                )
+            )
+        }
+    }
+
+    fun playVoiceNote(path: String) {
+        scope.launch {
+            try {
+                val mp = MediaPlayer().apply {
+                    setDataSource(path)
+                    prepare()
+                    start()
+                }
+                mp.setOnCompletionListener { it.release() }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private fun pcmToWav(pcm: ByteArray, sampleRate: Int): ByteArray {
+        val out = ByteArrayOutputStream(44 + pcm.size)
+        val totalDataLen = pcm.size + 36
+        val byteRate = sampleRate * 2
+        fun writeIntLE(v: Int) {
+            out.write(v and 0xff); out.write((v shr 8) and 0xff); out.write((v shr 16) and 0xff); out.write((v shr 24) and 0xff)
+        }
+        fun writeShortLE(v: Int) {
+            out.write(v and 0xff); out.write((v shr 8) and 0xff)
+        }
+        out.write("RIFF".toByteArray()); writeIntLE(totalDataLen); out.write("WAVE".toByteArray())
+        out.write("fmt ".toByteArray()); writeIntLE(16); writeShortLE(1); writeShortLE(1)
+        writeIntLE(sampleRate); writeIntLE(byteRate); writeShortLE(2); writeShortLE(16)
+        out.write("data".toByteArray()); writeIntLE(pcm.size); out.write(pcm)
+        return out.toByteArray()
     }
 
     // ==================== VOICE CALLS ====================
@@ -550,6 +937,25 @@ class LanEngine(private val context: Context) {
         }
     }
 
+    fun sendRemoteKey(vkCode: Int) {
+        val sock = activeScreenSocket ?: return
+        if (!screenRunning.get() || !_screenShare.value.allowControl) return
+        scope.launch {
+            try {
+                for (ev in listOf("key_down", "key_up")) {
+                    val enc = crypto.encryptJson(JSONObject().apply {
+                        put("type", "INPUT")
+                        put("event", ev)
+                        put("vk", vkCode)
+                    })
+                    synchronized(screenSendLock) {
+                        writeFrame(DataOutputStream(sock.getOutputStream()), enc)
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
     fun endScreenShare() {
         screenRunning.set(false)
         pendingScreenDecision?.invoke(false)
@@ -604,7 +1010,7 @@ class LanEngine(private val context: Context) {
         }
     }
 
-    // ==================== PERSISTENCE & MESSAGING ====================
+    // ==================== PERSISTENCE ====================
 
     private fun appendMessage(channelId: String, msg: ChatMessage) {
         _messages.update { current ->
@@ -616,6 +1022,7 @@ class LanEngine(private val context: Context) {
             _unreadCounts.update { current ->
                 current + (channelId to ((current[channelId] ?: 0) + 1))
             }
+            onNotifyMessage?.invoke(channelId, msg.sender, msg.content)
         }
     }
 
@@ -632,6 +1039,9 @@ class LanEngine(private val context: Context) {
                         put("ts", m.timestampMs)
                         put("isMe", m.isMe)
                         put("isBroadcast", m.isBroadcast)
+                        put("msgType", m.msgType)
+                        if (m.filePath != null) put("filePath", m.filePath)
+                        put("fileSizeBytes", m.fileSizeBytes)
                     })
                 }
                 root.put(ch, arr)
@@ -660,7 +1070,10 @@ class LanEngine(private val context: Context) {
                             content = o.optString("content"),
                             timestampMs = o.optLong("ts"),
                             isMe = o.optBoolean("isMe"),
-                            isBroadcast = o.optBoolean("isBroadcast")
+                            isBroadcast = o.optBoolean("isBroadcast"),
+                            msgType = o.optString("msgType", "text"),
+                            filePath = o.optString("filePath", "").ifBlank { null },
+                            fileSizeBytes = o.optLong("fileSizeBytes", 0L)
                         )
                     )
                 }
@@ -670,6 +1083,40 @@ class LanEngine(private val context: Context) {
         } catch (_: Exception) {
             emptyMap()
         }
+    }
+
+    private fun saveGroups() {
+        try {
+            val arr = JSONArray()
+            for (g in groupMap.values) {
+                arr.put(JSONObject().apply {
+                    put("id", g.id)
+                    put("name", g.name)
+                    put("members", JSONArray(g.members))
+                })
+            }
+            prefs.edit().putString(GROUPS_KEY, arr.toString()).apply()
+        } catch (_: Exception) {}
+    }
+
+    private fun loadGroups() {
+        val raw = prefs.getString(GROUPS_KEY, null) ?: return
+        try {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val id = o.optString("id")
+                val name = o.optString("name")
+                val mArr = o.optJSONArray("members") ?: JSONArray()
+                val members = (0 until mArr.length()).map { mArr.getString(it) }
+                if (id.isNotBlank()) groupMap[id] = GroupChannel(id, name, members)
+            }
+            emitGroups()
+        } catch (_: Exception) {}
+    }
+
+    private fun emitGroups() {
+        _groups.value = groupMap.values.sortedBy { it.name }
     }
 
     // ==================== NETWORK LOOPS ====================
@@ -774,12 +1221,12 @@ class LanEngine(private val context: Context) {
         val buf = ByteArray(65535)
         while (running.get() && scope.isActive) {
             try {
-                val pkt = DatagramPacket(buf, buf.size)
                 val sock = udpSocket
                 if (sock == null) {
                     delay(1000)
                     continue
                 }
+                val pkt = DatagramPacket(buf, buf.size)
                 sock.receive(pkt)
                 val senderIp = pkt.address.hostAddress ?: continue
                 if (senderIp == _localIp.value || senderIp.startsWith("127.")) continue
@@ -891,6 +1338,80 @@ class LanEngine(private val context: Context) {
                     val content = msg.optString("content", "")
                     if (!(isBcast && sName == username)) {
                         appendMessage(ch, ChatMessage(channelId = ch, sender = sName, content = content, isMe = false, isBroadcast = isBcast))
+                    }
+                    writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACK")))
+                }
+                "GROUP_CREATE" -> {
+                    val gid = msg.optString("group_id")
+                    val gname = msg.optString("group_name", "Team Group")
+                    val mArr = msg.optJSONArray("members") ?: JSONArray()
+                    val members = (0 until mArr.length()).map { mArr.getString(it) }
+                    if (gid.isNotBlank()) {
+                        groupMap[gid] = GroupChannel(gid, gname, members)
+                        saveGroups()
+                        emitGroups()
+                    }
+                    writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACK")))
+                }
+                "GROUP_MSG" -> {
+                    val gid = msg.optString("group_id")
+                    val gname = msg.optString("group_name", "Team Group")
+                    val sName = msg.optString("sender", "Colleague")
+                    val content = msg.optString("content", "")
+                    if (gid.isNotBlank()) {
+                        if (!groupMap.containsKey(gid)) {
+                            groupMap[gid] = GroupChannel(gid, gname, listOf(senderIp, _localIp.value))
+                            saveGroups()
+                            emitGroups()
+                        }
+                        if (sName != username) {
+                            appendMessage(gid, ChatMessage(channelId = gid, sender = sName, content = content, isMe = false))
+                        }
+                    }
+                    writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACK")))
+                }
+                "FILE_OFFER" -> {
+                    val sName = msg.optString("sender", "Colleague")
+                    val fname = msg.optString("filename", "file.bin").replace("/", "_")
+                    val b64 = msg.optString("data", "")
+                    if (b64.isNotBlank()) {
+                        val bytes = Base64.decode(b64, Base64.DEFAULT)
+                        val dir = File(context.filesDir, "received_files").apply { mkdirs() }
+                        val out = File(dir, fname).apply { writeBytes(bytes) }
+                        appendMessage(
+                            senderIp,
+                            ChatMessage(
+                                channelId = senderIp,
+                                sender = sName,
+                                content = "📎 Received file: $fname (${bytes.size / 1024} KB)",
+                                isMe = false,
+                                msgType = "file",
+                                filePath = out.absolutePath,
+                                fileSizeBytes = bytes.size.toLong()
+                            )
+                        )
+                    }
+                    writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACK")))
+                }
+                "VOICE_MEMO" -> {
+                    val sName = msg.optString("sender", "Colleague")
+                    val dur = msg.optDouble("duration", 0.0)
+                    val b64 = msg.optString("audio", "")
+                    if (b64.isNotBlank()) {
+                        val bytes = Base64.decode(b64, Base64.DEFAULT)
+                        val dir = File(context.filesDir, "received_files").apply { mkdirs() }
+                        val out = File(dir, "vn_${System.currentTimeMillis()}.wav").apply { writeBytes(bytes) }
+                        appendMessage(
+                            senderIp,
+                            ChatMessage(
+                                channelId = senderIp,
+                                sender = sName,
+                                content = "🎙️ Voice Note (${String.format(Locale.US, "%.1fs", dur)})",
+                                isMe = false,
+                                msgType = "voice",
+                                filePath = out.absolutePath
+                            )
+                        )
                     }
                     writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACK")))
                 }

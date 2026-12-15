@@ -11,8 +11,8 @@ android {
         applicationId = "com.aero.lanmessenger"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.5.6"
+        versionCode = 2
+        versionName = "1.7.0"
     }
 
     buildTypes {
@@ -50,4 +50,5 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+    implementation("com.journeyapps:zxing-android-embedded:4.3.0")
 }
