@@ -67,7 +67,10 @@ data class VoiceCallState(
     val statusText: String = "",
     val muted: Boolean = false,
     val speakerOn: Boolean = true,
-    val remoteVideoFrame: Bitmap? = null
+    val useFrontCamera: Boolean = true,
+    val videoPaused: Boolean = false,
+    val remoteVideoFrame: Bitmap? = null,
+    val localVideoFrame: Bitmap? = null
 )
 
 data class ScreenShareState(

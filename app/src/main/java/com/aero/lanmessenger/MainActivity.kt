@@ -12,9 +12,11 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
@@ -33,13 +35,17 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.Cameraswitch
 import androidx.compose.material.icons.filled.Campaign
 import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.EmojiEmotions
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.Keyboard
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.People
@@ -50,7 +56,12 @@ import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.VideocamOff
+import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material.icons.filled.VolumeUp
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.roundToInt
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -715,54 +726,216 @@ fun VoiceCallOverlay(engine: LanEngine, state: VoiceCallState) {
         if (micOk && camOk) engine.acceptIncomingCall() else engine.declineIncomingCall()
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xDD020617)),
-        contentAlignment = Alignment.Center
+    var showControls by remember { mutableStateOf(true) }
+    var fitScreen by remember { mutableStateOf(false) }
+    var pipOffsetX by remember { mutableFloatStateOf(0f) }
+    var pipOffsetY by remember { mutableFloatStateOf(0f) }
+    var elapsedSec by remember { mutableIntStateOf(0) }
+    val isConnected = state.statusText.contains("Connected", ignoreCase = true)
+
+    LaunchedEffect(isConnected, state.active) {
+        if (isConnected && state.active) {
+            elapsedSec = 0
+            while (true) {
+                kotlinx.coroutines.delay(1000)
+                elapsedSec += 1
+            }
+        }
+    }
+
+    val timerText = if (isConnected) {
+        String.format(Locale.US, "%02d:%02d", elapsedSec / 60, elapsedSec % 60)
+    } else {
+        state.statusText
+    }
+
+    Dialog(
+        onDismissRequest = {},
+        properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Card(
-            colors = CardDefaults.cardColors(containerColor = Color(0xFF0F172A)),
-            shape = RoundedCornerShape(16.dp),
+        Box(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(24.dp)
+                .fillMaxSize()
+                .background(Color(0xFF060B19))
+                .pointerInput(state.isVideo, state.incoming) {
+                    detectTapGestures {
+                        if (state.isVideo && !state.incoming) showControls = !showControls
+                    }
+                }
         ) {
-            Column(
-                modifier = Modifier.padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Text(if (state.isVideo) "📹 Video Call" else "🎙️ Voice Call", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color(0xFF38BDF8))
-                Spacer(Modifier.height(8.dp))
-                Text(state.peerName, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White)
-                Spacer(Modifier.height(4.dp))
-                Text(state.statusText, fontSize = 13.sp, color = Color(0xFF94A3B8))
-                if (state.isVideo && state.remoteVideoFrame != null) {
-                    Spacer(Modifier.height(12.dp))
-                    Image(
-                        bitmap = state.remoteVideoFrame.asImageBitmap(),
-                        contentDescription = "Remote Video",
+            // 1. Full-Screen Remote Video (or Voice Call Avatar Centerpiece)
+            if (state.isVideo && state.remoteVideoFrame != null && !state.incoming) {
+                Image(
+                    bitmap = state.remoteVideoFrame.asImageBitmap(),
+                    contentDescription = "Remote Video",
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = if (fitScreen) ContentScale.Fit else ContentScale.Crop
+                )
+            } else {
+                Column(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(260.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xFF020617)),
-                        contentScale = ContentScale.Fit
+                            .size(116.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFF0F172A))
+                            .padding(4.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val initials = state.peerName.trim().split(" ").filter { it.isNotEmpty() }.take(2)
+                            .joinToString("") { it.first().uppercaseChar().toString() }.ifEmpty { "AU" }
+                        Text(initials, fontSize = 38.sp, fontWeight = FontWeight.Bold, color = Color(0xFF38BDF8))
+                    }
+                    Spacer(Modifier.height(18.dp))
+                    Text(state.peerName, fontSize = 26.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        if (state.incoming) {
+                            if (state.isVideo) "Incoming encrypted video call..." else "Incoming encrypted voice call..."
+                        } else timerText,
+                        fontSize = 15.sp,
+                        color = Color(0xFF94A3B8)
                     )
                 }
-                Spacer(Modifier.height(24.dp))
+            }
 
-                if (state.incoming) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
-                        Button(
-                            onClick = { engine.declineIncomingCall() },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
-                        ) {
-                            Icon(Icons.Default.CallEnd, contentDescription = null)
-                            Spacer(Modifier.width(6.dp))
-                            Text("Decline")
+            // 2. Top Translucent Header Bar (WhatsApp-style)
+            if (showControls || state.incoming || !state.isVideo) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .align(Alignment.TopCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color(0xCC020617), Color(0x00020617))
+                            )
+                        )
+                        .padding(horizontal = 16.dp, vertical = 18.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = Color(0xFF22C55E),
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                "End-to-End Encrypted",
+                                fontSize = 11.sp,
+                                color = Color(0xFF22C55E),
+                                fontWeight = FontWeight.Medium
+                            )
                         }
-                        Button(
+                        if (state.isVideo && state.remoteVideoFrame != null && !state.incoming) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(state.peerName, fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                            Text(timerText, fontSize = 13.sp, color = Color(0xFFCBD5E1))
+                        }
+                    }
+                    if (state.isVideo && !state.incoming) {
+                        IconButton(onClick = { fitScreen = !fitScreen }) {
+                            Icon(
+                                if (fitScreen) Icons.Default.Fullscreen else Icons.Default.FullscreenExit,
+                                contentDescription = "Toggle Fit/Fill",
+                                tint = Color.White
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 3. Draggable Picture-in-Picture (PiP) Local Self-View
+            if (state.isVideo && !state.incoming) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFF0F172A),
+                    border = BorderStroke(1.5.dp, Color(0x88FFFFFF)),
+                    shadowElevation = 10.dp,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 74.dp, end = 14.dp)
+                        .offset { IntOffset(pipOffsetX.roundToInt(), pipOffsetY.roundToInt()) }
+                        .size(width = 112.dp, height = 158.dp)
+                        .pointerInput(Unit) {
+                            detectDragGestures { change, dragAmount ->
+                                change.consume()
+                                pipOffsetX += dragAmount.x
+                                pipOffsetY += dragAmount.y
+                            }
+                        }
+                        .clickable { engine.switchCamera() }
+                ) {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        if (!state.videoPaused && state.localVideoFrame != null) {
+                            Image(
+                                bitmap = state.localVideoFrame.asImageBitmap(),
+                                contentDescription = "My Camera",
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop
+                            )
+                        } else {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Icon(
+                                    if (state.videoPaused) Icons.Default.VideocamOff else Icons.Default.Videocam,
+                                    contentDescription = null,
+                                    tint = Color(0xFF94A3B8),
+                                    modifier = Modifier.size(28.dp)
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    if (state.videoPaused) "Camera Off" else "Starting...",
+                                    fontSize = 10.sp,
+                                    color = Color(0xFF94A3B8)
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .background(Color(0x66000000))
+                                .padding(vertical = 3.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                if (state.useFrontCamera) "Front • Tap to flip" else "Back • Tap to flip",
+                                fontSize = 9.sp,
+                                color = Color.White
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 4. Bottom Controls (Incoming vs Active Call)
+            if (state.incoming) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 52.dp),
+                    horizontalArrangement = Arrangement.spacedBy(48.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        FloatingActionButton(
+                            onClick = { engine.declineIncomingCall() },
+                            containerColor = Color(0xFFEF4444),
+                            contentColor = Color.White,
+                            shape = CircleShape,
+                            modifier = Modifier.size(66.dp)
+                        ) {
+                            Icon(Icons.Default.CallEnd, contentDescription = "Decline", modifier = Modifier.size(30.dp))
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text("Decline", color = Color.White, fontSize = 13.sp)
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        FloatingActionButton(
                             onClick = {
                                 val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
                                 val hasCam = !state.isVideo || ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
@@ -772,36 +945,94 @@ fun VoiceCallOverlay(engine: LanEngine, state: VoiceCallState) {
                                     else arrayOf(Manifest.permission.RECORD_AUDIO)
                                 )
                             },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF16A34A))
+                            containerColor = Color(0xFF22C55E),
+                            contentColor = Color.White,
+                            shape = CircleShape,
+                            modifier = Modifier.size(66.dp)
                         ) {
-                            Icon(Icons.Default.Call, contentDescription = null)
-                            Spacer(Modifier.width(6.dp))
-                            Text("Accept")
+                            Icon(
+                                if (state.isVideo) Icons.Default.Videocam else Icons.Default.Call,
+                                contentDescription = "Accept",
+                                modifier = Modifier.size(30.dp)
+                            )
                         }
+                        Spacer(Modifier.height(8.dp))
+                        Text("Accept", color = Color.White, fontSize = 13.sp)
                     }
-                } else {
-                    Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-                        FilledTonalIconButton(onClick = { engine.toggleMute() }) {
+                }
+            } else if (showControls || !state.isVideo) {
+                Surface(
+                    shape = RoundedCornerShape(38.dp),
+                    color = Color(0xD90F172A),
+                    border = BorderStroke(1.dp, Color(0x33FFFFFF)),
+                    shadowElevation = 12.dp,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 16.dp, vertical = 28.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (state.isVideo) {
+                            IconButton(
+                                onClick = { engine.switchCamera() },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xFF1E293B))
+                            ) {
+                                Icon(Icons.Default.Cameraswitch, contentDescription = "Flip Camera", tint = Color.White)
+                            }
+                            IconButton(
+                                onClick = { engine.toggleVideoPause() },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .background(if (state.videoPaused) Color.White else Color(0xFF1E293B))
+                            ) {
+                                Icon(
+                                    if (state.videoPaused) Icons.Default.VideocamOff else Icons.Default.Videocam,
+                                    contentDescription = "Toggle Camera",
+                                    tint = if (state.videoPaused) Color(0xFF0F172A) else Color.White
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = { engine.toggleSpeaker() },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(if (state.speakerOn) Color(0xFF0284C7) else Color(0xFF1E293B))
+                        ) {
+                            Icon(
+                                if (state.speakerOn) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
+                                contentDescription = "Speaker",
+                                tint = Color.White
+                            )
+                        }
+                        IconButton(
+                            onClick = { engine.toggleMute() },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(if (state.muted) Color.White else Color(0xFF1E293B))
+                        ) {
                             Icon(
                                 if (state.muted) Icons.Default.MicOff else Icons.Default.Mic,
                                 contentDescription = "Mute",
-                                tint = if (state.muted) Color(0xFFEF4444) else Color.White
+                                tint = if (state.muted) Color(0xFFDC2626) else Color.White
                             )
                         }
-                        FilledTonalIconButton(onClick = { engine.toggleSpeaker() }) {
-                            Icon(
-                                Icons.Default.VolumeUp,
-                                contentDescription = "Speaker",
-                                tint = if (state.speakerOn) Color(0xFF38BDF8) else Color(0xFF94A3B8)
-                            )
-                        }
-                        Button(
+                        IconButton(
                             onClick = { engine.endVoiceCall() },
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
+                            modifier = Modifier
+                                .size(54.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFFEF4444))
                         ) {
-                            Icon(Icons.Default.CallEnd, contentDescription = "Hang up")
-                            Spacer(Modifier.width(6.dp))
-                            Text("End")
+                            Icon(Icons.Default.CallEnd, contentDescription = "End Call", tint = Color.White)
                         }
                     }
                 }

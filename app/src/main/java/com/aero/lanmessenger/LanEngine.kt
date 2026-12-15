@@ -135,6 +135,9 @@ class LanEngine(private val context: Context) {
     @Volatile private var pendingCallDecision: ((Boolean) -> Unit)? = null
     private val callRunning = AtomicBoolean(false)
     private val callMuted = AtomicBoolean(false)
+    private val useFrontCam = AtomicBoolean(true)
+    private val videoPaused = AtomicBoolean(false)
+    private val cameraRestartSignal = AtomicBoolean(false)
 
     // Active Screen Share state
     @Volatile private var activeScreenSocket: Socket? = null
@@ -747,6 +750,9 @@ class LanEngine(private val context: Context) {
             speakerOn = _settings.value.speakerphoneByDefault
         )
         callMuted.set(false)
+        useFrontCam.set(true)
+        videoPaused.set(false)
+        cameraRestartSignal.set(false)
 
         scope.launch {
             try {
@@ -789,6 +795,26 @@ class LanEngine(private val context: Context) {
         val next = !callMuted.get()
         callMuted.set(next)
         _voiceCall.update { it.copy(muted = next) }
+    }
+
+    fun switchCamera() {
+        if (!callRunning.get() || !_voiceCall.value.isVideo) return
+        val nextFront = !useFrontCam.get()
+        useFrontCam.set(nextFront)
+        cameraRestartSignal.set(true)
+        _voiceCall.update { it.copy(useFrontCamera = nextFront) }
+    }
+
+    fun toggleVideoPause() {
+        if (!callRunning.get() || !_voiceCall.value.isVideo) return
+        val nextPaused = !videoPaused.get()
+        videoPaused.set(nextPaused)
+        _voiceCall.update {
+            it.copy(
+                videoPaused = nextPaused,
+                localVideoFrame = if (nextPaused) null else it.localVideoFrame
+            )
+        }
     }
 
     fun toggleSpeaker() {
@@ -892,11 +918,17 @@ class LanEngine(private val context: Context) {
             scope.launch {
                 try {
                     val cm = context.getSystemService(Context.CAMERA_SERVICE) as? android.hardware.camera2.CameraManager
-                    val camId = cm?.cameraIdList?.firstOrNull { id ->
-                        cm.getCameraCharacteristics(id).get(android.hardware.camera2.CameraCharacteristics.LENS_FACING) ==
+                    while (cm != null && callRunning.get() && !sock.isClosed) {
+                        cameraRestartSignal.set(false)
+                        val desiredFacing = if (useFrontCam.get()) {
                             android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT
-                    } ?: cm?.cameraIdList?.firstOrNull()
-                    if (cm != null && camId != null) {
+                        } else {
+                            android.hardware.camera2.CameraCharacteristics.LENS_FACING_BACK
+                        }
+                        val camId = cm.cameraIdList.firstOrNull { id ->
+                            cm.getCameraCharacteristics(id).get(android.hardware.camera2.CameraCharacteristics.LENS_FACING) == desiredFacing
+                        } ?: cm.cameraIdList.firstOrNull()
+                        if (camId != null) {
                     val chars = cm.getCameraCharacteristics(camId)
                     val sensorOrientation = chars.get(android.hardware.camera2.CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
                     val isFrontCam = chars.get(android.hardware.camera2.CameraCharacteristics.LENS_FACING) ==
@@ -910,7 +942,7 @@ class LanEngine(private val context: Context) {
                         val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
                         try {
                             val now = System.currentTimeMillis()
-                            if (now - lastSent >= 100 && callRunning.get() && !sock.isClosed && videoSending.compareAndSet(false, true)) {
+                            if (!videoPaused.get() && now - lastSent >= 100 && callRunning.get() && !sock.isClosed && videoSending.compareAndSet(false, true)) {
                                 lastSent = now
                                 val buffer = img.planes[0].buffer
                                 val rawBytes = ByteArray(buffer.remaining())
@@ -944,6 +976,17 @@ class LanEngine(private val context: Context) {
                                             val tw = (oriented.width * scale).toInt().coerceAtLeast(1)
                                             val th = (oriented.height * scale).toInt().coerceAtLeast(1)
                                             val scaled = Bitmap.createScaledBitmap(oriented, tw, th, true)
+                                            val previewBmp = if (isFrontCam) {
+                                                val mirrorM = android.graphics.Matrix().apply { postScale(-1f, 1f, scaled.width / 2f, scaled.height / 2f) }
+                                                Bitmap.createBitmap(scaled, 0, 0, scaled.width, scaled.height, mirrorM, true)
+                                            } else {
+                                                scaled.copy(Bitmap.Config.ARGB_8888, false)
+                                            }
+                                            if (!videoPaused.get()) {
+                                                _voiceCall.update { it.copy(localVideoFrame = previewBmp) }
+                                            } else {
+                                                previewBmp.recycle()
+                                            }
                                             val baos = ByteArrayOutputStream()
                                             scaled.compress(Bitmap.CompressFormat.JPEG, 55, baos)
                                             if (scaled !== oriented) scaled.recycle()
@@ -983,8 +1026,11 @@ class LanEngine(private val context: Context) {
                             override fun onDisconnected(camera: android.hardware.camera2.CameraDevice) { camera.close() }
                             override fun onError(camera: android.hardware.camera2.CameraDevice, error: Int) { camera.close() }
                         }, camHandler)
-                        while (callRunning.get() && !sock.isClosed) { delay(200) }
+                        while (callRunning.get() && !sock.isClosed && !cameraRestartSignal.get()) { delay(120) }
                         try { camDev?.close(); reader.close(); camThread.quitSafely() } catch (_: Exception) {}
+                        } else {
+                            break
+                        }
                     }
                 } catch (_: Exception) {}
             }
