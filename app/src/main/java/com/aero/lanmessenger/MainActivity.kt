@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.compose.BackHandler
@@ -1110,16 +1111,38 @@ fun ScreenShareOverlay(engine: LanEngine, state: ScreenShareState) {
     }
 
     if (state.isHosting) {
+        val context = LocalContext.current
+        val accEnabled = AeroAccessibilityService.instance != null
         AlertDialog(
             onDismissRequest = {},
             title = { Text("📺 Sharing Mobile Screen") },
-            text = { Text("${state.statusText}\n\nYou can switch to other apps — use the notification bar or tap Stop Sharing to end.") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("${state.statusText}\n\nYou can switch to other apps — use the notification bar or tap Stop Sharing to end.")
+                    if (!accEnabled) {
+                        Text(
+                            "To let your colleague tap & swipe your screen remotely, enable 'Aero Remote Control' in Accessibility Settings.",
+                            fontSize = 12.sp,
+                            color = Color(0xFFFBBF24)
+                        )
+                    } else {
+                        Text("✅ Remote Touch Control is active.", fontSize = 12.sp, color = Color(0xFF4ADE80))
+                    }
+                }
+            },
             confirmButton = {
                 Button(
                     onClick = { engine.endScreenShare() },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
                 ) { Text("Stop Sharing") }
-            }
+            },
+            dismissButton = if (!accEnabled) {
+                {
+                    OutlinedButton(onClick = {
+                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }) { Text("Enable Touch Control") }
+                }
+            } else null
         )
         return
     }
@@ -1152,6 +1175,15 @@ fun ScreenShareOverlay(engine: LanEngine, state: ScreenShareState) {
                     Text(state.statusText, color = if (state.allowControl) Color(0xFF4ADE80) else Color(0xFF94A3B8), fontSize = 11.sp)
                 }
                 if (state.allowControl) {
+                    IconButton(onClick = { engine.sendRemoteNav("back") }) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color(0xFF94A3B8))
+                    }
+                    TextButton(onClick = { engine.sendRemoteNav("home") }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                        Text("Home", color = Color(0xFF38BDF8), fontSize = 11.sp)
+                    }
+                    TextButton(onClick = { engine.sendRemoteNav("recents") }, contentPadding = PaddingValues(horizontal = 6.dp)) {
+                        Text("Apps", color = Color(0xFF38BDF8), fontSize = 11.sp)
+                    }
                     IconButton(onClick = { showKeyInput = !showKeyInput }) {
                         Icon(Icons.Default.Keyboard, contentDescription = "Send Keys", tint = Color(0xFF38BDF8))
                     }
@@ -1189,36 +1221,90 @@ fun ScreenShareOverlay(engine: LanEngine, state: ScreenShareState) {
                 }
             }
 
+            val bmp = state.frame
+            fun toNorm(ptX: Float, ptY: Float): Pair<Float, Float> {
+                val bw = boxSize.width.coerceAtLeast(1).toFloat()
+                val bh = boxSize.height.coerceAtLeast(1).toFloat()
+                val ux = ((ptX - bw / 2f - offsetX) / scale) + bw / 2f
+                val uy = ((ptY - bh / 2f - offsetY) / scale) + bh / 2f
+                if (bmp == null || bmp.width <= 0 || bmp.height <= 0) {
+                    return (ux / bw).coerceIn(0f, 1f) to (uy / bh).coerceIn(0f, 1f)
+                }
+                val imgAspect = bmp.width.toFloat() / bmp.height.toFloat()
+                val boxAspect = bw / bh
+                val fittedW: Float
+                val fittedH: Float
+                if (imgAspect > boxAspect) {
+                    fittedW = bw
+                    fittedH = bw / imgAspect
+                } else {
+                    fittedH = bh
+                    fittedW = bh * imgAspect
+                }
+                val left = (bw - fittedW) / 2f
+                val top = (bh - fittedH) / 2f
+                val nx = ((ux - left) / fittedW).coerceIn(0f, 1f)
+                val ny = ((uy - top) / fittedH).coerceIn(0f, 1f)
+                return nx to ny
+            }
+
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
                     .onSizeChanged { boxSize = it }
-                    .pointerInput(Unit) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            scale = (scale * zoom).coerceIn(1f, 4f)
-                            if (scale > 1f) {
-                                offsetX += pan.x
-                                offsetY += pan.y
-                            } else {
-                                offsetX = 0f
-                                offsetY = 0f
+                    .pointerInput(state.allowControl, boxSize, bmp, scale, offsetX, offsetY) {
+                        if (state.allowControl) {
+                            detectTapGestures { offset ->
+                                val (nx, ny) = toNorm(offset.x, offset.y)
+                                engine.sendRemoteTouch("mouse_down", nx, ny, "left")
+                                engine.sendRemoteTouch("mouse_up", nx, ny, "left")
                             }
                         }
                     }
-                    .pointerInput(state.allowControl, boxSize) {
-                        if (state.allowControl) {
-                            detectTapGestures { offset ->
-                                val nx = (offset.x / boxSize.width.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                val ny = (offset.y / boxSize.height.coerceAtLeast(1)).coerceIn(0f, 1f)
-                                engine.sendRemoteTouch("mouse_down", nx, ny, "left")
-                                engine.sendRemoteTouch("mouse_up", nx, ny, "left")
+                    .pointerInput(state.allowControl, boxSize, bmp, scale, offsetX, offsetY) {
+                        if (state.allowControl && scale <= 1.05f) {
+                            var startX = 0f
+                            var startY = 0f
+                            var curX = 0f
+                            var curY = 0f
+                            detectDragGestures(
+                                onDragStart = { start ->
+                                    startX = start.x
+                                    startY = start.y
+                                    curX = start.x
+                                    curY = start.y
+                                },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    curX += dragAmount.x
+                                    curY += dragAmount.y
+                                },
+                                onDragEnd = {
+                                    val dx = curX - startX
+                                    val dy = curY - startY
+                                    if (dx * dx + dy * dy > 400f) {
+                                        val (x1, y1) = toNorm(startX, startY)
+                                        val (x2, y2) = toNorm(curX, curY)
+                                        engine.sendRemoteSwipe(x1, y1, x2, y2)
+                                    }
+                                }
+                            )
+                        } else {
+                            detectTransformGestures { _, pan, zoom, _ ->
+                                scale = (scale * zoom).coerceIn(1f, 4f)
+                                if (scale > 1f) {
+                                    offsetX += pan.x
+                                    offsetY += pan.y
+                                } else {
+                                    offsetX = 0f
+                                    offsetY = 0f
+                                }
                             }
                         }
                     },
                 contentAlignment = Alignment.Center
             ) {
-                val bmp = state.frame
                 if (bmp != null) {
                     Image(
                         bitmap = bmp.asImageBitmap(),

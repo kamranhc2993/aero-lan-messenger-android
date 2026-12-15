@@ -1288,9 +1288,33 @@ class LanEngine(private val context: Context) {
                         val plain = crypto.decryptBytes(raw)
                         if (plain.isNotEmpty() && plain[0] == '{'.code.toByte()) {
                             val j = JSONObject(String(plain, Charsets.UTF_8))
-                            if (j.optString("type") == "SCREEN_STOP") {
-                                screenRunning.set(false)
-                                break
+                            when (j.optString("type")) {
+                                "SCREEN_STOP" -> {
+                                    screenRunning.set(false)
+                                    break
+                                }
+                                "INPUT" -> {
+                                    val acc = AeroAccessibilityService.instance
+                                    if (acc != null) {
+                                        when (j.optString("event")) {
+                                            "tap", "mouse_down" -> {
+                                                val nx = j.optDouble("x", 0.5).toFloat()
+                                                val ny = j.optDouble("y", 0.5).toFloat()
+                                                acc.performTap(nx, ny)
+                                            }
+                                            "swipe" -> {
+                                                val x1 = j.optDouble("x1", 0.5).toFloat()
+                                                val y1 = j.optDouble("y1", 0.5).toFloat()
+                                                val x2 = j.optDouble("x2", 0.5).toFloat()
+                                                val y2 = j.optDouble("y2", 0.5).toFloat()
+                                                acc.performSwipe(x1, y1, x2, y2)
+                                            }
+                                            "nav" -> {
+                                                acc.performGlobalNav(j.optString("action", ""))
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1302,13 +1326,13 @@ class LanEngine(private val context: Context) {
             var lastSentMs = 0L
             while (screenRunning.get() && !sock.isClosed) {
                 val now = System.currentTimeMillis()
-                if (now - lastSentMs < 95L) {
-                    Thread.sleep(20)
+                if (now - lastSentMs < 55L) {
+                    Thread.sleep(10)
                     continue
                 }
                 val img = reader.acquireLatestImage()
                 if (img == null) {
-                    Thread.sleep(20)
+                    Thread.sleep(10)
                     continue
                 }
                 var bmp: Bitmap? = null
@@ -1395,6 +1419,43 @@ class LanEngine(private val context: Context) {
                     synchronized(screenSendLock) {
                         writeFrame(DataOutputStream(sock.getOutputStream()), enc)
                     }
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun sendRemoteSwipe(x1: Float, y1: Float, x2: Float, y2: Float) {
+        val sock = activeScreenSocket ?: return
+        if (!screenRunning.get() || !_screenShare.value.allowControl) return
+        scope.launch {
+            try {
+                val enc = crypto.encryptJson(JSONObject().apply {
+                    put("type", "INPUT")
+                    put("event", "swipe")
+                    put("x1", x1.coerceIn(0f, 1f).toDouble())
+                    put("y1", y1.coerceIn(0f, 1f).toDouble())
+                    put("x2", x2.coerceIn(0f, 1f).toDouble())
+                    put("y2", y2.coerceIn(0f, 1f).toDouble())
+                })
+                synchronized(screenSendLock) {
+                    writeFrame(DataOutputStream(sock.getOutputStream()), enc)
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun sendRemoteNav(action: String) {
+        val sock = activeScreenSocket ?: return
+        if (!screenRunning.get() || !_screenShare.value.allowControl) return
+        scope.launch {
+            try {
+                val enc = crypto.encryptJson(JSONObject().apply {
+                    put("type", "INPUT")
+                    put("event", "nav")
+                    put("action", action)
+                })
+                synchronized(screenSendLock) {
+                    writeFrame(DataOutputStream(sock.getOutputStream()), enc)
                 }
             } catch (_: Exception) {}
         }
@@ -1967,7 +2028,8 @@ class LanEngine(private val context: Context) {
                         if (accepted) {
                             val perm = requestMediaProjectionSync()
                             if (perm != null) {
-                                writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACCEPTED").put("allow_control", false)))
+                                val canCtrl = (AeroAccessibilityService.instance != null)
+                                writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACCEPTED").put("allow_control", canCtrl)))
                                 keepOpen = true
                                 activeScreenSocket = sock
                                 runMobileScreenHostLoop(sock, senderIp, sName, perm.first, perm.second)

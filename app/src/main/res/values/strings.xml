@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">Aero LAN Messenger</string>
+    <string name="accessibility_service_desc">Allows trusted colleagues to perform remote touch, swipe, and navigation gestures during an approved Aero LAN Messenger screen-sharing session.</string>
 </resources>
