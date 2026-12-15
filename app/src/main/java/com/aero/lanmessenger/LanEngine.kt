@@ -897,6 +897,10 @@ class LanEngine(private val context: Context) {
                             android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT
                     } ?: cm?.cameraIdList?.firstOrNull()
                     if (cm != null && camId != null) {
+                    val chars = cm.getCameraCharacteristics(camId)
+                    val sensorOrientation = chars.get(android.hardware.camera2.CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+                    val isFrontCam = chars.get(android.hardware.camera2.CameraCharacteristics.LENS_FACING) ==
+                        android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT
                     val camThread = android.os.HandlerThread("AeroCamThread").apply { start() }
                     val camHandler = android.os.Handler(camThread.looper)
                     val reader = android.media.ImageReader.newInstance(640, 480, android.graphics.ImageFormat.JPEG, 2)
@@ -915,10 +919,35 @@ class LanEngine(private val context: Context) {
                                     try {
                                         val srcBmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
                                         val finalBytes = if (srcBmp != null) {
-                                            val scaled = android.graphics.Bitmap.createScaledBitmap(srcBmp, 320, 240, true)
+                                            val wm = context.getSystemService(Context.WINDOW_SERVICE) as? android.view.WindowManager
+                                            @Suppress("DEPRECATION")
+                                            val dispRot = wm?.defaultDisplay?.rotation ?: android.view.Surface.ROTATION_0
+                                            val deviceDeg = when (dispRot) {
+                                                android.view.Surface.ROTATION_90 -> 90
+                                                android.view.Surface.ROTATION_180 -> 180
+                                                android.view.Surface.ROTATION_270 -> 270
+                                                else -> 0
+                                            }
+                                            val rotDeg = if (isFrontCam) {
+                                                (sensorOrientation + deviceDeg) % 360
+                                            } else {
+                                                (sensorOrientation - deviceDeg + 360) % 360
+                                            }
+                                            val oriented = if (rotDeg != 0) {
+                                                val m = android.graphics.Matrix().apply { postRotate(rotDeg.toFloat()) }
+                                                Bitmap.createBitmap(srcBmp, 0, 0, srcBmp.width, srcBmp.height, m, true)
+                                            } else {
+                                                srcBmp
+                                            }
+                                            val maxSide = 320f
+                                            val scale = minOf(1f, maxSide / maxOf(oriented.width, oriented.height).toFloat())
+                                            val tw = (oriented.width * scale).toInt().coerceAtLeast(1)
+                                            val th = (oriented.height * scale).toInt().coerceAtLeast(1)
+                                            val scaled = Bitmap.createScaledBitmap(oriented, tw, th, true)
                                             val baos = ByteArrayOutputStream()
-                                            scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 50, baos)
-                                            if (scaled !== srcBmp) scaled.recycle()
+                                            scaled.compress(Bitmap.CompressFormat.JPEG, 55, baos)
+                                            if (scaled !== oriented) scaled.recycle()
+                                            if (oriented !== srcBmp) oriented.recycle()
                                             srcBmp.recycle()
                                             baos.toByteArray()
                                         } else rawBytes

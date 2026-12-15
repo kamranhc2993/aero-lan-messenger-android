@@ -744,9 +744,10 @@ fun VoiceCallOverlay(engine: LanEngine, state: VoiceCallState) {
                         contentDescription = "Remote Video",
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(240.dp)
-                            .clip(RoundedCornerShape(12.dp)),
-                        contentScale = ContentScale.Crop
+                            .height(260.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF020617)),
+                        contentScale = ContentScale.Fit
                     )
                 }
                 Spacer(Modifier.height(24.dp))
