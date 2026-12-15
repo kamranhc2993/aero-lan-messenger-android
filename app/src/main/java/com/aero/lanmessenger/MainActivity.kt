@@ -51,6 +51,7 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
@@ -84,8 +85,11 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -276,6 +280,7 @@ fun RosterScreen(engine: LanEngine, onOpenChat: (String, String) -> Unit, showOn
     var showSettings by remember { mutableStateOf(false) }
     var showAddIpDialog by remember { mutableStateOf(false) }
     var showCreateGroup by remember { mutableStateOf(false) }
+    var showMyQrDialog by remember { mutableStateOf(false) }
     var qrResultMsg by remember { mutableStateOf<String?>(null) }
 
     val qrLauncher = rememberLauncherForActivityResult(ScanContract()) { res ->
@@ -307,15 +312,32 @@ fun RosterScreen(engine: LanEngine, onOpenChat: (String, String) -> Unit, showOn
                     IconButton(onClick = { showAddIpDialog = true }) {
                         Icon(Icons.Default.Add, contentDescription = "Add PC IP")
                     }
-                    IconButton(onClick = {
-                        val opts = ScanOptions().apply {
-                            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                            setPrompt("Scan Aero Desktop QR Code")
-                            setBeepEnabled(false)
+                    var showQrMenu by remember { mutableStateOf(false) }
+                    Box {
+                        IconButton(onClick = { showQrMenu = true }) {
+                            Icon(Icons.Default.QrCodeScanner, contentDescription = "QR Setup")
                         }
-                        qrLauncher.launch(opts)
-                    }) {
-                        Icon(Icons.Default.QrCodeScanner, contentDescription = "QR Setup")
+                        DropdownMenu(expanded = showQrMenu, onDismissRequest = { showQrMenu = false }) {
+                            DropdownMenuItem(
+                                text = { Text("📷 Scan QR Code") },
+                                onClick = {
+                                    showQrMenu = false
+                                    val opts = ScanOptions().apply {
+                                        setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                                        setPrompt("Scan Aero QR Code")
+                                        setBeepEnabled(false)
+                                    }
+                                    qrLauncher.launch(opts)
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("📱 Show My QR Code") },
+                                onClick = {
+                                    showQrMenu = false
+                                    showMyQrDialog = true
+                                }
+                            )
+                        }
                     }
                     IconButton(onClick = { showCreateGroup = true }) {
                         Icon(Icons.Default.GroupAdd, contentDescription = "Create Group")
@@ -447,6 +469,15 @@ fun RosterScreen(engine: LanEngine, onOpenChat: (String, String) -> Unit, showOn
         CreateGroupDialog(engine = engine, peers = peers, onDismiss = { showCreateGroup = false })
     }
 
+    if (showMyQrDialog) {
+        QrGeneratorDialog(
+            passphrase = settings.passphrase,
+            localIp = localIp,
+            updateUrl = settings.updateUrl,
+            onDismiss = { showMyQrDialog = false }
+        )
+    }
+
     qrResultMsg?.let { msg ->
         AlertDialog(
             onDismissRequest = { qrResultMsg = null },
@@ -455,6 +486,71 @@ fun RosterScreen(engine: LanEngine, onOpenChat: (String, String) -> Unit, showOn
             confirmButton = { Button(onClick = { qrResultMsg = null }) { Text("OK") } }
         )
     }
+}
+
+@Composable
+fun QrGeneratorDialog(passphrase: String, localIp: String, updateUrl: String, onDismiss: () -> Unit) {
+    val payload = remember(passphrase, localIp, updateUrl) {
+        JSONObject().apply {
+            put("passphrase", passphrase)
+            put("ip", localIp)
+            if (updateUrl.isNotBlank()) put("update_url", updateUrl)
+        }.toString()
+    }
+    val qrBitmap = remember(payload) {
+        try {
+            val size = 512
+            val matrix = QRCodeWriter().encode(payload, BarcodeFormat.QR_CODE, size, size)
+            val pixels = IntArray(size * size)
+            for (y in 0 until size) {
+                val offset = y * size
+                for (x in 0 until size) {
+                    pixels[offset + x] = if (matrix[x, y]) android.graphics.Color.BLACK else android.graphics.Color.WHITE
+                }
+            }
+            android.graphics.Bitmap.createBitmap(pixels, size, size, android.graphics.Bitmap.Config.ARGB_8888)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("📱 My QR Quick-Setup") },
+        text = {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    "Have a colleague scan this QR code from their Aero Android app to auto-configure Passphrase & IP:",
+                    fontSize = 12.sp,
+                    color = Color(0xFF94A3B8)
+                )
+                Spacer(Modifier.height(12.dp))
+                if (qrBitmap != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(220.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color.White)
+                            .padding(8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Image(
+                            bitmap = qrBitmap.asImageBitmap(),
+                            contentDescription = "Aero QR Code",
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                } else {
+                    Text("Unable to generate QR code.", color = Color(0xFFEF4444), fontSize = 12.sp)
+                }
+                Spacer(Modifier.height(10.dp))
+                Text("IP: $localIp", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) { Text("Close") }
+        }
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
