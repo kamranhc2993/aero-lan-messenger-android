@@ -121,6 +121,7 @@ class LanEngine(private val context: Context) {
 
     // Active Voice Call state
     @Volatile private var activeCallSocket: Socket? = null
+    var onCallStateChanged: ((Boolean, String, Boolean) -> Unit)? = null
     @Volatile private var pendingCallDecision: ((Boolean) -> Unit)? = null
     private val callRunning = AtomicBoolean(false)
     private val callMuted = AtomicBoolean(false)
@@ -790,11 +791,13 @@ class LanEngine(private val context: Context) {
             am?.mode = AudioManager.MODE_NORMAL
         } catch (_: Exception) {}
         _voiceCall.value = VoiceCallState()
+        onCallStateChanged?.invoke(false, "", false)
     }
 
     @SuppressLint("MissingPermission")
     private fun runVoiceCallSession(sock: Socket, peerIp: String, peerName: String, isVideo: Boolean = false) {
         callRunning.set(true)
+        onCallStateChanged?.invoke(true, peerName, isVideo)
         _voiceCall.update {
             it.copy(
                 active = true,
@@ -948,6 +951,9 @@ class LanEngine(private val context: Context) {
                 if (isVideo && plain.isNotEmpty() && plain[0] == '{'.code.toByte()) {
                     try {
                         val j = JSONObject(String(plain, Charsets.UTF_8))
+                        if (j.optString("t") == "END") {
+                            break
+                        }
                         val dBytes = Base64.decode(j.optString("d"), Base64.DEFAULT)
                         if (j.optString("t") == "A") {
                             player?.write(dBytes, 0, dBytes.size)

@@ -16,6 +16,9 @@ class AeroLanService : Service() {
     companion object {
         const val CHANNEL_BG = "aero_lan_bg"
         const val CHANNEL_MSG = "aero_lan_msg"
+        const val CHANNEL_CALL = "aero_lan_call"
+        const val ACTION_END_CALL = "com.aero.lanmessenger.ACTION_END_CALL"
+        const val NOTIF_CALL_ID = 1002
         const val EXTRA_CHANNEL_ID = "extra_channel_id"
         const val EXTRA_CHANNEL_TITLE = "extra_channel_title"
 
@@ -47,10 +50,18 @@ class AeroLanService : Service() {
         engine.onNotifyMessage = { channelId, title, body ->
             showMessageNotification(channelId, title, body)
         }
+        engine.onCallStateChanged = { active, peerName, isVideo ->
+            updateCallNotification(active, peerName, isVideo)
+        }
         engine.start()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_END_CALL) {
+            getEngine(this).endVoiceCall()
+            updateCallNotification(false, "", false)
+            return START_STICKY
+        }
         val openIntent = Intent(this, MainActivity::class.java)
         val pi = PendingIntent.getActivity(
             this, 0, openIntent,
@@ -94,6 +105,40 @@ class AeroLanService : Service() {
         nm.notify(channelId.hashCode(), notif)
     }
 
+    private fun updateCallNotification(active: Boolean, peerName: String, isVideo: Boolean) {
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        if (!active) {
+            nm.cancel(NOTIF_CALL_ID)
+            return
+        }
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+        }
+        val openPi = PendingIntent.getActivity(
+            this, NOTIF_CALL_ID, openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val endIntent = Intent(this, AeroLanService::class.java).apply {
+            action = ACTION_END_CALL
+        }
+        val endPi = PendingIntent.getService(
+            this, NOTIF_CALL_ID + 1, endIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val title = if (isVideo) "Ongoing Video Call" else "Ongoing Voice Call"
+        val notif = NotificationCompat.Builder(this, CHANNEL_CALL)
+            .setContentTitle("$title • $peerName")
+            .setContentText("Tap to return to call or press End Call to disconnect")
+            .setSmallIcon(android.R.drawable.sym_call_incoming)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setContentIntent(openPi)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "End Call", endPi)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .build()
+        nm.notify(NOTIF_CALL_ID, notif)
+    }
+
     private fun createNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -102,6 +147,9 @@ class AeroLanService : Service() {
             )
             nm.createNotificationChannel(
                 NotificationChannel(CHANNEL_MSG, "Messages & Calls", NotificationManager.IMPORTANCE_HIGH)
+            )
+            nm.createNotificationChannel(
+                NotificationChannel(CHANNEL_CALL, "Active Calls", NotificationManager.IMPORTANCE_HIGH)
             )
         }
     }
