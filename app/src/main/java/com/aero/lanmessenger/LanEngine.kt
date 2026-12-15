@@ -874,28 +874,43 @@ class LanEngine(private val context: Context) {
                             android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT
                     } ?: cm?.cameraIdList?.firstOrNull()
                     if (cm != null && camId != null) {
-                        val camThread = android.os.HandlerThread("AeroCamThread").apply { start() }
-                        val camHandler = android.os.Handler(camThread.looper)
-                        val reader = android.media.ImageReader.newInstance(640, 480, android.graphics.ImageFormat.JPEG, 2)
-                        var lastSent = 0L
-                        reader.setOnImageAvailableListener({ r ->
-                            val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
-                            try {
-                                val now = System.currentTimeMillis()
-                                if (now - lastSent >= 120 && callRunning.get() && !sock.isClosed) {
-                                    lastSent = now
-                                    val buffer = img.planes[0].buffer
-                                    val bytes = ByteArray(buffer.remaining())
-                                    buffer.get(bytes)
-                                    val enc = crypto.encryptJson(JSONObject().put("t", "V").put("d", Base64.encodeToString(bytes, Base64.NO_WRAP)))
-                                    scope.launch {
-                                        try { synchronized(sendLock) { writeFrame(dout, enc) } } catch (_: Exception) {}
+                    val camThread = android.os.HandlerThread("AeroCamThread").apply { start() }
+                    val camHandler = android.os.Handler(camThread.looper)
+                    val reader = android.media.ImageReader.newInstance(640, 480, android.graphics.ImageFormat.JPEG, 2)
+                    val videoSending = AtomicBoolean(false)
+                    var lastSent = 0L
+                    reader.setOnImageAvailableListener({ r ->
+                        val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                        try {
+                            val now = System.currentTimeMillis()
+                            if (now - lastSent >= 100 && callRunning.get() && !sock.isClosed && videoSending.compareAndSet(false, true)) {
+                                lastSent = now
+                                val buffer = img.planes[0].buffer
+                                val rawBytes = ByteArray(buffer.remaining())
+                                buffer.get(rawBytes)
+                                scope.launch {
+                                    try {
+                                        val srcBmp = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size)
+                                        val finalBytes = if (srcBmp != null) {
+                                            val scaled = android.graphics.Bitmap.createScaledBitmap(srcBmp, 320, 240, true)
+                                            val baos = ByteArrayOutputStream()
+                                            scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 50, baos)
+                                            if (scaled !== srcBmp) scaled.recycle()
+                                            srcBmp.recycle()
+                                            baos.toByteArray()
+                                        } else rawBytes
+                                        val enc = crypto.encryptJson(JSONObject().put("t", "V").put("d", Base64.encodeToString(finalBytes, Base64.NO_WRAP)))
+                                        synchronized(sendLock) { writeFrame(dout, enc) }
+                                    } catch (_: Exception) {
+                                    } finally {
+                                        videoSending.set(false)
                                     }
                                 }
-                            } finally {
-                                img.close()
                             }
-                        }, camHandler)
+                        } finally {
+                            img.close()
+                        }
+                    }, camHandler)
                         var camDev: android.hardware.camera2.CameraDevice? = null
                         cm.openCamera(camId, object : android.hardware.camera2.CameraDevice.StateCallback() {
                             override fun onOpened(camera: android.hardware.camera2.CameraDevice) {
@@ -924,6 +939,7 @@ class LanEngine(private val context: Context) {
         } else null
 
         try {
+            sock.tcpNoDelay = true
             sock.soTimeout = 10_000
             player?.play()
             while (callRunning.get() && !sock.isClosed) {
@@ -1077,6 +1093,7 @@ class LanEngine(private val context: Context) {
             statusText = if (allowCtrl) "Remote Control Active" else "View Only"
         )
         try {
+            sock.tcpNoDelay = true
             sock.soTimeout = 10_000
             val din = DataInputStream(sock.getInputStream())
             while (screenRunning.get() && !sock.isClosed) {
