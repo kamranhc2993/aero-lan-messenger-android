@@ -1,19 +1,29 @@
 package com.aero.lanmessenger
 
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
+import android.media.ImageReader
 import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.provider.OpenableColumns
 import android.util.Base64
 import android.webkit.MimeTypeMap
@@ -131,6 +141,12 @@ class LanEngine(private val context: Context) {
     @Volatile private var pendingScreenDecision: ((Boolean) -> Unit)? = null
     private val screenRunning = AtomicBoolean(false)
     private val screenSendLock = Any()
+    var onMediaProjectionForeground: ((Boolean, String) -> Unit)? = null
+    var onRequestMediaProjection: (((Int, Intent?) -> Unit) -> Unit)? = null
+    @Volatile private var mediaProjection: MediaProjection? = null
+    @Volatile private var virtualDisplay: VirtualDisplay? = null
+    @Volatile private var screenImageReader: ImageReader? = null
+    @Volatile private var screenHandlerThread: HandlerThread? = null
 
     // Voice Note recording
     private val voiceNoteRecording = AtomicBoolean(false)
@@ -646,13 +662,17 @@ class LanEngine(private val context: Context) {
         scope.launch {
             val dir = File(context.filesDir, "received_files").apply { mkdirs() }
             val localFile = File(dir, "vn_${System.currentTimeMillis()}.wav").apply { writeBytes(wav) }
+            val memoId = UUID.randomUUID().toString()
             val b64 = Base64.encodeToString(wav, Base64.NO_WRAP)
             val enc = crypto.encryptJson(JSONObject().apply {
                 put("type", "VOICE_MEMO")
+                put("memo_id", memoId)
                 put("sender", username)
                 put("desk", desk)
                 put("duration", durationSec)
+                put("audio_b64", b64)
                 put("audio", b64)
+                put("is_broadcast", channelId == "all")
                 put("timestamp", System.currentTimeMillis() / 1000.0)
             })
             if (channelId == "all") {
@@ -1016,6 +1036,190 @@ class LanEngine(private val context: Context) {
         }
     }
 
+    fun startMobileScreenShare(peerIp: String, peerName: String) {
+        if (screenRunning.get()) return
+        _screenShare.value = ScreenShareState(
+            active = true,
+            isHosting = true,
+            peerIp = peerIp,
+            peerName = peerName,
+            statusText = "Requesting screen capture permission..."
+        )
+        scope.launch {
+            val perm = requestMediaProjectionSync()
+            if (perm == null) {
+                _screenShare.value = ScreenShareState()
+                return@launch
+            }
+            val (resultCode, data) = perm
+            _screenShare.update { it.copy(statusText = "Offering screen to $peerName...") }
+            try {
+                val sock = Socket()
+                sock.connect(InetSocketAddress(peerIp, TCP_PORT), 6000)
+                sock.soTimeout = 50_000
+                val din = DataInputStream(sock.getInputStream())
+                val dout = DataOutputStream(sock.getOutputStream())
+                writeFrame(dout, crypto.encryptJson(JSONObject().apply {
+                    put("type", "SCREEN_OFFER")
+                    put("mode", "share")
+                    put("sender", username)
+                    put("desk", desk)
+                }))
+                val resp = crypto.decryptJson(readFrame(din))
+                if (resp.optString("status") == "ACCEPTED") {
+                    activeScreenSocket = sock
+                    runMobileScreenHostLoop(sock, peerIp, peerName, resultCode, data)
+                } else {
+                    sock.close()
+                    _screenShare.value = ScreenShareState()
+                }
+            } catch (_: Exception) {
+                _screenShare.value = ScreenShareState()
+            }
+        }
+    }
+
+    private fun requestMediaProjectionSync(): Pair<Int, Intent>? {
+        val requester = onRequestMediaProjection ?: return null
+        val latch = java.util.concurrent.CountDownLatch(1)
+        var resCode = Activity.RESULT_CANCELED
+        var resData: Intent? = null
+        requester { code, data ->
+            resCode = code
+            resData = data
+            latch.countDown()
+        }
+        latch.await(60, java.util.concurrent.TimeUnit.SECONDS)
+        val intentData = resData
+        return if (resCode == Activity.RESULT_OK && intentData != null) {
+            resCode to intentData
+        } else {
+            null
+        }
+    }
+
+    private fun runMobileScreenHostLoop(sock: Socket, peerIp: String, peerName: String, resultCode: Int, data: Intent) {
+        screenRunning.set(true)
+        onMediaProjectionForeground?.invoke(true, peerName)
+        _screenShare.value = ScreenShareState(
+            active = true,
+            isHosting = true,
+            peerIp = peerIp,
+            peerName = peerName,
+            statusText = "Sharing your mobile screen with $peerName"
+        )
+        try {
+            // Brief pause so foreground service with mediaProjection type is active before getMediaProjection
+            Thread.sleep(150)
+            val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val mp = mpm.getMediaProjection(resultCode, data)
+            mediaProjection = mp
+            val dm = context.resources.displayMetrics
+            val maxDim = 720
+            val scale = minOf(1.0f, maxDim.toFloat() / maxOf(dm.widthPixels, dm.heightPixels).toFloat())
+            val width = ((dm.widthPixels * scale).toInt()).coerceAtLeast(320) and 1.inv()
+            val height = ((dm.heightPixels * scale).toInt()).coerceAtLeast(320) and 1.inv()
+            val density = dm.densityDpi
+
+            val ht = HandlerThread("AeroScreenCap").apply { start() }
+            screenHandlerThread = ht
+            val handler = Handler(ht.looper)
+
+            mp.registerCallback(object : MediaProjection.Callback() {
+                override fun onStop() {
+                    endScreenShare()
+                }
+            }, handler)
+
+            val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+            screenImageReader = reader
+            virtualDisplay = mp.createVirtualDisplay(
+                "AeroMobileScreen",
+                width,
+                height,
+                density,
+                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                reader.surface,
+                null,
+                handler
+            )
+
+            sock.tcpNoDelay = true
+            sock.soTimeout = 5_000
+            val din = DataInputStream(sock.getInputStream())
+            val dout = DataOutputStream(sock.getOutputStream())
+
+            val recvThread = Thread {
+                try {
+                    while (screenRunning.get() && !sock.isClosed) {
+                        val raw = try {
+                            readFrame(din)
+                        } catch (_: java.net.SocketTimeoutException) {
+                            continue
+                        }
+                        val plain = crypto.decryptBytes(raw)
+                        if (plain.isNotEmpty() && plain[0] == '{'.code.toByte()) {
+                            val j = JSONObject(String(plain, Charsets.UTF_8))
+                            if (j.optString("type") == "SCREEN_STOP") {
+                                screenRunning.set(false)
+                                break
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    screenRunning.set(false)
+                }
+            }.apply { isDaemon = true; start() }
+
+            var lastSentMs = 0L
+            while (screenRunning.get() && !sock.isClosed) {
+                val now = System.currentTimeMillis()
+                if (now - lastSentMs < 95L) {
+                    Thread.sleep(20)
+                    continue
+                }
+                val img = reader.acquireLatestImage()
+                if (img == null) {
+                    Thread.sleep(20)
+                    continue
+                }
+                var bmp: Bitmap? = null
+                var cropped: Bitmap? = null
+                try {
+                    val plane = img.planes[0]
+                    val buffer = plane.buffer
+                    val pixelStride = plane.pixelStride
+                    val rowStride = plane.rowStride
+                    val rowPadding = rowStride - pixelStride * width
+                    val bmpWidth = width + rowPadding / pixelStride
+                    bmp = Bitmap.createBitmap(bmpWidth, height, Bitmap.Config.ARGB_8888)
+                    bmp.copyPixelsFromBuffer(buffer)
+                    val outBmp = if (rowPadding > 0) {
+                        cropped = Bitmap.createBitmap(bmp, 0, 0, width, height)
+                        cropped
+                    } else {
+                        bmp
+                    }
+                    val baos = ByteArrayOutputStream()
+                    outBmp.compress(Bitmap.CompressFormat.JPEG, 60, baos)
+                    val enc = crypto.encryptBytes(baos.toByteArray())
+                    synchronized(screenSendLock) {
+                        writeFrame(dout, enc)
+                    }
+                    lastSentMs = now
+                } finally {
+                    img.close()
+                    cropped?.recycle()
+                    bmp?.recycle()
+                }
+            }
+            recvThread.interrupt()
+        } catch (_: Exception) {
+        } finally {
+            endScreenShare()
+        }
+    }
+
     fun acceptIncomingScreenShare() {
         pendingScreenDecision?.invoke(true)
         pendingScreenDecision = null
@@ -1072,6 +1276,15 @@ class LanEngine(private val context: Context) {
         screenRunning.set(false)
         pendingScreenDecision?.invoke(false)
         pendingScreenDecision = null
+        try { virtualDisplay?.release() } catch (_: Exception) {}
+        virtualDisplay = null
+        try { screenImageReader?.close() } catch (_: Exception) {}
+        screenImageReader = null
+        try { mediaProjection?.stop() } catch (_: Exception) {}
+        mediaProjection = null
+        try { screenHandlerThread?.quitSafely() } catch (_: Exception) {}
+        screenHandlerThread = null
+        onMediaProjectionForeground?.invoke(false, "")
         val sock = activeScreenSocket
         activeScreenSocket = null
         if (sock != null && !sock.isClosed) {
@@ -1509,7 +1722,7 @@ class LanEngine(private val context: Context) {
                 "VOICE_MEMO" -> {
                     val sName = msg.optString("sender", "Colleague")
                     val dur = msg.optDouble("duration", 0.0)
-                    val b64 = msg.optString("audio", "")
+                    val b64 = msg.optString("audio_b64", "").ifBlank { msg.optString("audio", "") }
                     if (b64.isNotBlank()) {
                         val bytes = Base64.decode(b64, Base64.DEFAULT)
                         val dir = File(context.filesDir, "received_files").apply { mkdirs() }
@@ -1599,8 +1812,42 @@ class LanEngine(private val context: Context) {
                             writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "DECLINED")))
                             _screenShare.value = ScreenShareState()
                         }
+                    } else if (mode == "request" && !screenRunning.get()) {
+                        var accepted = _settings.value.autoAcceptScreenShare
+                        if (!accepted) {
+                            val latch = java.util.concurrent.CountDownLatch(1)
+                            pendingScreenDecision = { ok ->
+                                accepted = ok
+                                latch.countDown()
+                            }
+                            _screenShare.value = ScreenShareState(
+                                active = true,
+                                incomingOffer = true,
+                                isHosting = true,
+                                peerIp = senderIp,
+                                peerName = sName,
+                                statusText = "$sName wants to view your mobile screen"
+                            )
+                            latch.await(45, java.util.concurrent.TimeUnit.SECONDS)
+                            pendingScreenDecision = null
+                        }
+                        if (accepted) {
+                            val perm = requestMediaProjectionSync()
+                            if (perm != null) {
+                                writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACCEPTED").put("allow_control", false)))
+                                keepOpen = true
+                                activeScreenSocket = sock
+                                runMobileScreenHostLoop(sock, senderIp, sName, perm.first, perm.second)
+                            } else {
+                                writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "DECLINED").put("reason", "Screen capture permission denied")))
+                                _screenShare.value = ScreenShareState()
+                            }
+                        } else {
+                            writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "DECLINED")))
+                            _screenShare.value = ScreenShareState()
+                        }
                     } else {
-                        writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "DECLINED").put("reason", "Mobile screen hosting not supported")))
+                        writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "DECLINED").put("reason", "Screen session busy")))
                     }
                 }
                 else -> {

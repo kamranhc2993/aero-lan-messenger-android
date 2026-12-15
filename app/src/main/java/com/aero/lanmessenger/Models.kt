@@ -73,6 +73,7 @@ data class VoiceCallState(
 data class ScreenShareState(
     val active: Boolean = false,
     val incomingOffer: Boolean = false,
+    val isHosting: Boolean = false,
     val peerIp: String = "",
     val peerName: String = "",
     val allowControl: Boolean = false,

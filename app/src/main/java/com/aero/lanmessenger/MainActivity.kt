@@ -3,9 +3,11 @@ package com.aero.lanmessenger
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -79,11 +81,25 @@ class MainActivity : ComponentActivity() {
 
     private lateinit var engine: LanEngine
     private val initialChannelState = mutableStateOf<Pair<String, String>?>(null)
+    private var mediaProjectionCallback: ((Int, Intent?) -> Unit)? = null
+    private lateinit var mediaProjectionLauncher: ActivityResultLauncher<Intent>
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        mediaProjectionLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+            val cb = mediaProjectionCallback
+            mediaProjectionCallback = null
+            cb?.invoke(res.resultCode, res.data)
+        }
         AeroLanService.ensureStarted(applicationContext)
         engine = AeroLanService.getEngine(applicationContext)
+        engine.onRequestMediaProjection = { cb ->
+            runOnUiThread {
+                mediaProjectionCallback = cb
+                val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                mediaProjectionLauncher.launch(mpm.createScreenCaptureIntent())
+            }
+        }
         handleIntentChannel(intent)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -505,8 +521,27 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
                         }) {
                             Icon(Icons.Default.Videocam, contentDescription = "Video Call", tint = Color(0xFFA855F7))
                         }
-                        IconButton(onClick = { engine.requestScreenShare(channelId, title) }) {
-                            Icon(Icons.Default.Tv, contentDescription = "View Screen", tint = Color(0xFF38BDF8))
+                        var showScreenMenu by remember { mutableStateOf(false) }
+                        Box {
+                            IconButton(onClick = { showScreenMenu = true }) {
+                                Icon(Icons.Default.Tv, contentDescription = "Screen Share", tint = Color(0xFF38BDF8))
+                            }
+                            DropdownMenu(expanded = showScreenMenu, onDismissRequest = { showScreenMenu = false }) {
+                                DropdownMenuItem(
+                                    text = { Text("📺 Share My Mobile Screen") },
+                                    onClick = {
+                                        showScreenMenu = false
+                                        engine.startMobileScreenShare(channelId, title)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("🖥️ View / Control Desktop Screen") },
+                                    onClick = {
+                                        showScreenMenu = false
+                                        engine.requestScreenShare(channelId, title)
+                                    }
+                                )
+                            }
                         }
                     }
                     IconButton(onClick = {
@@ -779,13 +814,33 @@ fun ScreenShareOverlay(engine: LanEngine, state: ScreenShareState) {
     if (state.incomingOffer) {
         AlertDialog(
             onDismissRequest = { engine.declineIncomingScreenShare() },
-            title = { Text("📺 Incoming Screen Share") },
-            text = { Text("${state.peerName} (${state.peerIp}) wants to share their screen with you.") },
+            title = { Text(if (state.isHosting) "📺 Screen Share Request" else "📺 Incoming Screen Share") },
+            text = {
+                Text(
+                    if (state.isHosting) "${state.peerName} (${state.peerIp}) is requesting to view your mobile screen."
+                    else "${state.peerName} (${state.peerIp}) wants to share their screen with you."
+                )
+            },
             confirmButton = {
                 Button(onClick = { engine.acceptIncomingScreenShare() }) { Text("Accept") }
             },
             dismissButton = {
                 TextButton(onClick = { engine.declineIncomingScreenShare() }) { Text("Decline") }
+            }
+        )
+        return
+    }
+
+    if (state.isHosting) {
+        AlertDialog(
+            onDismissRequest = {},
+            title = { Text("📺 Sharing Mobile Screen") },
+            text = { Text("${state.statusText}\n\nYou can switch to other apps — use the notification bar or tap Stop Sharing to end.") },
+            confirmButton = {
+                Button(
+                    onClick = { engine.endScreenShare() },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
+                ) { Text("Stop Sharing") }
             }
         )
         return
