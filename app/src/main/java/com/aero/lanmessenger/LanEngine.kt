@@ -874,13 +874,15 @@ class LanEngine(private val context: Context) {
                             android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT
                     } ?: cm?.cameraIdList?.firstOrNull()
                     if (cm != null && camId != null) {
-                        val reader = android.media.ImageReader.newInstance(320, 240, android.graphics.ImageFormat.JPEG, 2)
+                        val camThread = android.os.HandlerThread("AeroCamThread").apply { start() }
+                        val camHandler = android.os.Handler(camThread.looper)
+                        val reader = android.media.ImageReader.newInstance(640, 480, android.graphics.ImageFormat.JPEG, 2)
                         var lastSent = 0L
                         reader.setOnImageAvailableListener({ r ->
                             val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
                             try {
                                 val now = System.currentTimeMillis()
-                                if (now - lastSent >= 100 && callRunning.get() && !sock.isClosed) {
+                                if (now - lastSent >= 120 && callRunning.get() && !sock.isClosed) {
                                     lastSent = now
                                     val buffer = img.planes[0].buffer
                                     val bytes = ByteArray(buffer.remaining())
@@ -893,7 +895,7 @@ class LanEngine(private val context: Context) {
                             } finally {
                                 img.close()
                             }
-                        }, null)
+                        }, camHandler)
                         var camDev: android.hardware.camera2.CameraDevice? = null
                         cm.openCamera(camId, object : android.hardware.camera2.CameraDevice.StateCallback() {
                             override fun onOpened(camera: android.hardware.camera2.CameraDevice) {
@@ -905,17 +907,17 @@ class LanEngine(private val context: Context) {
                                     @Suppress("DEPRECATION")
                                     camera.createCaptureSession(listOf(reader.surface), object : android.hardware.camera2.CameraCaptureSession.StateCallback() {
                                         override fun onConfigured(session: android.hardware.camera2.CameraCaptureSession) {
-                                            try { session.setRepeatingRequest(req.build(), null, null) } catch (_: Exception) {}
+                                            try { session.setRepeatingRequest(req.build(), null, camHandler) } catch (_: Exception) {}
                                         }
                                         override fun onConfigureFailed(session: android.hardware.camera2.CameraCaptureSession) {}
-                                    }, null)
+                                    }, camHandler)
                                 } catch (_: Exception) {}
                             }
                             override fun onDisconnected(camera: android.hardware.camera2.CameraDevice) { camera.close() }
                             override fun onError(camera: android.hardware.camera2.CameraDevice, error: Int) { camera.close() }
-                        }, null)
+                        }, camHandler)
                         while (callRunning.get() && !sock.isClosed) { delay(200) }
-                        try { camDev?.close(); reader.close() } catch (_: Exception) {}
+                        try { camDev?.close(); reader.close(); camThread.quitSafely() } catch (_: Exception) {}
                     }
                 } catch (_: Exception) {}
             }

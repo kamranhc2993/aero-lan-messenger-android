@@ -672,10 +672,12 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
 @Composable
 fun VoiceCallOverlay(engine: LanEngine, state: VoiceCallState) {
     val context = LocalContext.current
-    val micPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        if (granted) engine.acceptIncomingCall() else engine.declineIncomingCall()
+    val callPermsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { perms ->
+        val micOk = perms[Manifest.permission.RECORD_AUDIO] == true
+        val camOk = !state.isVideo || perms[Manifest.permission.CAMERA] == true
+        if (micOk && camOk) engine.acceptIncomingCall() else engine.declineIncomingCall()
     }
 
     Box(
@@ -727,8 +729,12 @@ fun VoiceCallOverlay(engine: LanEngine, state: VoiceCallState) {
                         Button(
                             onClick = {
                                 val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                                if (hasMic) engine.acceptIncomingCall()
-                                else micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                val hasCam = !state.isVideo || ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                                if (hasMic && hasCam) engine.acceptIncomingCall()
+                                else callPermsLauncher.launch(
+                                    if (state.isVideo) arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+                                    else arrayOf(Manifest.permission.RECORD_AUDIO)
+                                )
                             },
                             colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF16A34A))
                         ) {
