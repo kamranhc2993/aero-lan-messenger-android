@@ -98,6 +98,19 @@ class LanEngine(private val context: Context) {
 
     private val peerMap = ConcurrentHashMap<String, PeerStation>()
     private val groupMap = ConcurrentHashMap<String, GroupChannel>()
+    private val blockedPeers = ConcurrentHashMap<String, Long>().apply {
+        val raw = prefs.getString("blocked_peers_json", "{}") ?: "{}"
+        try {
+            val obj = JSONObject(raw)
+            val now = System.currentTimeMillis()
+            obj.keys().forEach { ip ->
+                val until = obj.optLong(ip, 0L)
+                if (until > now) put(ip, until)
+            }
+        } catch (_: Exception) {}
+    }
+    private val _blockedVersion = MutableStateFlow(0)
+    val blockedVersion: StateFlow<Int> = _blockedVersion.asStateFlow()
 
     private val _localIp = MutableStateFlow(resolveLocalIp())
     val localIp: StateFlow<String> = _localIp.asStateFlow()
@@ -728,6 +741,46 @@ class LanEngine(private val context: Context) {
     }
 
     // ==================== VOICE & VIDEO CALLS ====================
+
+    fun blockPeer(ip: String, hours: Int) {
+        val untilMs = System.currentTimeMillis() + hours * 3600_000L
+        blockedPeers[ip] = untilMs
+        saveBlockedPeers()
+        _blockedVersion.update { it + 1 }
+    }
+
+    fun unblockPeer(ip: String) {
+        blockedPeers.remove(ip)
+        saveBlockedPeers()
+        _blockedVersion.update { it + 1 }
+    }
+
+    fun isPeerBlocked(ip: String): Boolean {
+        val until = blockedPeers[ip] ?: return false
+        if (System.currentTimeMillis() >= until) {
+            blockedPeers.remove(ip)
+            saveBlockedPeers()
+            _blockedVersion.update { it + 1 }
+            return false
+        }
+        return true
+    }
+
+    fun getBlockRemainingMinutes(ip: String): Int {
+        val until = blockedPeers[ip] ?: return 0
+        val remMs = until - System.currentTimeMillis()
+        if (remMs <= 0) return 0
+        return ((remMs + 59_999L) / 60_000L).toInt()
+    }
+
+    private fun saveBlockedPeers() {
+        val obj = JSONObject()
+        val now = System.currentTimeMillis()
+        blockedPeers.forEach { (ip, until) ->
+            if (until > now) obj.put(ip, until)
+        }
+        prefs.edit().putString("blocked_peers_json", obj.toString()).apply()
+    }
 
     fun startVoiceCall(peerIp: String, peerName: String) {
         startCallInternal(peerIp, peerName, isVideo = false)
@@ -1720,6 +1773,11 @@ class LanEngine(private val context: Context) {
                 val sDesk = msg.optString("desk", peerMap[senderIp]?.desk ?: "Station")
                 val sStat = msg.optString("status", peerMap[senderIp]?.status ?: "Available")
                 upsertPeer(senderIp, sName, sDesk, sStat, msg.optString("version", APP_VERSION))
+            }
+
+            if (mType != "HEARTBEAT" && isPeerBlocked(senderIp)) {
+                writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "DECLINED").put("reason", "Blocked by recipient")))
+                return
             }
 
             when (mType) {

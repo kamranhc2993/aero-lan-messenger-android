@@ -60,11 +60,22 @@ class CryptoManager(passphrase: String = "AeroNetworkSecret") {
     }
 
     fun encryptJson(obj: JSONObject): ByteArray {
-        return encryptBytes(obj.toString().toByteArray(Charsets.UTF_8))
+        val payloadObj = JSONObject(obj.toString())
+        if (!payloadObj.has("_ts")) {
+            payloadObj.put("_ts", System.currentTimeMillis() / 1000.0)
+        }
+        return encryptBytes(payloadObj.toString().toByteArray(Charsets.UTF_8))
     }
 
     fun decryptJson(payload: ByteArray): JSONObject {
         val plain = decryptBytes(payload).toString(Charsets.UTF_8)
-        return JSONObject(plain)
+        val obj = JSONObject(plain)
+        if (obj.has("_ts")) {
+            val pktTs = obj.optDouble("_ts", Double.NaN)
+            if (pktTs.isNaN() || kotlin.math.abs((System.currentTimeMillis() / 1000.0) - pktTs) > 300.0) {
+                throw IllegalArgumentException("Encrypted packet timestamp outside 5-minute replay window")
+            }
+        }
+        return obj
     }
 }

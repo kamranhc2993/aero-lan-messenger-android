@@ -33,6 +33,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Cameraswitch
@@ -550,6 +551,51 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
                                     onClick = {
                                         showScreenMenu = false
                                         engine.requestScreenShare(channelId, title)
+                                    }
+                                )
+                            }
+                        }
+                        val blockedVer by engine.blockedVersion.collectAsState()
+                        val isBlocked = remember(blockedVer, channelId) { engine.isPeerBlocked(channelId) }
+                        var showBlockMenu by remember { mutableStateOf(false) }
+                        Box {
+                            IconButton(onClick = { showBlockMenu = true }) {
+                                Icon(
+                                    Icons.Default.Block,
+                                    contentDescription = "Block Peer",
+                                    tint = if (isBlocked) Color(0xFFEF4444) else Color(0xFF94A3B8)
+                                )
+                            }
+                            DropdownMenu(expanded = showBlockMenu, onDismissRequest = { showBlockMenu = false }) {
+                                if (isBlocked) {
+                                    val remMin = engine.getBlockRemainingMinutes(channelId)
+                                    DropdownMenuItem(
+                                        text = { Text("🔓 Unblock (${remMin}m left)") },
+                                        onClick = {
+                                            showBlockMenu = false
+                                            engine.unblockPeer(channelId)
+                                        }
+                                    )
+                                }
+                                DropdownMenuItem(
+                                    text = { Text("🚫 Block for 1 Hour") },
+                                    onClick = {
+                                        showBlockMenu = false
+                                        engine.blockPeer(channelId, 1)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("🚫 Block for 2 Hours") },
+                                    onClick = {
+                                        showBlockMenu = false
+                                        engine.blockPeer(channelId, 2)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("🚫 Block for 1 Day (24h)") },
+                                    onClick = {
+                                        showBlockMenu = false
+                                        engine.blockPeer(channelId, 24)
                                     }
                                 )
                             }
