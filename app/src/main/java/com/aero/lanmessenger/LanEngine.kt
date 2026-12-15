@@ -153,7 +153,8 @@ class LanEngine(private val context: Context) {
             licenseKey = prefs.getString("license_key", "") ?: "",
             licenseTier = prefs.getString("license_tier", "Free / Trial") ?: "Free / Trial",
             updateUrl = prefs.getString("update_url", "http://172.16.12.6:37022/android_version.json")
-                ?: "http://172.16.12.6:37022/android_version.json"
+                ?: "http://172.16.12.6:37022/android_version.json",
+            avatarColorHex = prefs.getLong("avatar_color", 0xFF16A34AL)
         )
     }
 
@@ -179,6 +180,7 @@ class LanEngine(private val context: Context) {
             .putString("license_key", clean.licenseKey)
             .putString("license_tier", clean.licenseTier)
             .putString("update_url", clean.updateUrl)
+            .putLong("avatar_color", clean.avatarColorHex)
             .apply()
         scope.launch { sendPresenceBeacon() }
     }
@@ -701,16 +703,25 @@ class LanEngine(private val context: Context) {
         return out.toByteArray()
     }
 
-    // ==================== VOICE CALLS ====================
+    // ==================== VOICE & VIDEO CALLS ====================
 
     fun startVoiceCall(peerIp: String, peerName: String) {
+        startCallInternal(peerIp, peerName, isVideo = false)
+    }
+
+    fun startVideoCall(peerIp: String, peerName: String) {
+        startCallInternal(peerIp, peerName, isVideo = true)
+    }
+
+    private fun startCallInternal(peerIp: String, peerName: String, isVideo: Boolean) {
         if (callRunning.get()) return
         _voiceCall.value = VoiceCallState(
             active = true,
             incoming = false,
+            isVideo = isVideo,
             peerIp = peerIp,
             peerName = peerName,
-            statusText = "Calling $peerName...",
+            statusText = if (isVideo) "Video calling $peerName..." else "Calling $peerName...",
             muted = false,
             speakerOn = _settings.value.speakerphoneByDefault
         )
@@ -724,14 +735,14 @@ class LanEngine(private val context: Context) {
                 val din = DataInputStream(sock.getInputStream())
                 val dout = DataOutputStream(sock.getOutputStream())
                 writeFrame(dout, crypto.encryptJson(JSONObject().apply {
-                    put("type", "VOICE_CALL_OFFER")
+                    put("type", if (isVideo) "VIDEO_CALL_OFFER" else "VOICE_CALL_OFFER")
                     put("sender", username)
                     put("desk", desk)
                 }))
                 val resp = crypto.decryptJson(readFrame(din))
                 if (resp.optString("status") == "ACCEPTED") {
                     activeCallSocket = sock
-                    runVoiceCallSession(sock, peerIp, peerName)
+                    runVoiceCallSession(sock, peerIp, peerName, isVideo)
                 } else {
                     sock.close()
                     _voiceCall.value = VoiceCallState()
@@ -782,15 +793,16 @@ class LanEngine(private val context: Context) {
     }
 
     @SuppressLint("MissingPermission")
-    private fun runVoiceCallSession(sock: Socket, peerIp: String, peerName: String) {
+    private fun runVoiceCallSession(sock: Socket, peerIp: String, peerName: String, isVideo: Boolean = false) {
         callRunning.set(true)
         _voiceCall.update {
             it.copy(
                 active = true,
                 incoming = false,
+                isVideo = isVideo,
                 peerIp = peerIp,
                 peerName = peerName,
-                statusText = "Connected",
+                statusText = if (isVideo) "Video Connected" else "Connected",
                 speakerOn = _settings.value.speakerphoneByDefault
             )
         }
@@ -829,6 +841,7 @@ class LanEngine(private val context: Context) {
                 .build()
         } catch (_: Exception) { null }
 
+        val sendLock = Any()
         val sendJob = scope.launch {
             try {
                 recorder?.startRecording()
@@ -836,8 +849,13 @@ class LanEngine(private val context: Context) {
                 while (callRunning.get() && !sock.isClosed) {
                     val n = recorder?.read(buf, 0, buf.size) ?: -1
                     if (n > 0 && !callMuted.get()) {
-                        val enc = crypto.encryptBytes(buf.copyOfRange(0, n))
-                        writeFrame(dout, enc)
+                        val rawPcm = buf.copyOfRange(0, n)
+                        val enc = if (isVideo) {
+                            crypto.encryptJson(JSONObject().put("t", "A").put("d", Base64.encodeToString(rawPcm, Base64.NO_WRAP)))
+                        } else {
+                            crypto.encryptBytes(rawPcm)
+                        }
+                        synchronized(sendLock) { writeFrame(dout, enc) }
                     } else if (callMuted.get()) {
                         delay(40)
                     }
@@ -847,18 +865,88 @@ class LanEngine(private val context: Context) {
             }
         }
 
+        val videoJob = if (isVideo) {
+            scope.launch {
+                try {
+                    val cm = context.getSystemService(Context.CAMERA_SERVICE) as? android.hardware.camera2.CameraManager
+                    val camId = cm?.cameraIdList?.firstOrNull { id ->
+                        cm.getCameraCharacteristics(id).get(android.hardware.camera2.CameraCharacteristics.LENS_FACING) ==
+                            android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT
+                    } ?: cm?.cameraIdList?.firstOrNull()
+                    if (cm != null && camId != null) {
+                        val reader = android.media.ImageReader.newInstance(320, 240, android.graphics.ImageFormat.JPEG, 2)
+                        var lastSent = 0L
+                        reader.setOnImageAvailableListener({ r ->
+                            val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                            try {
+                                val now = System.currentTimeMillis()
+                                if (now - lastSent >= 100 && callRunning.get() && !sock.isClosed) {
+                                    lastSent = now
+                                    val buffer = img.planes[0].buffer
+                                    val bytes = ByteArray(buffer.remaining())
+                                    buffer.get(bytes)
+                                    val enc = crypto.encryptJson(JSONObject().put("t", "V").put("d", Base64.encodeToString(bytes, Base64.NO_WRAP)))
+                                    scope.launch {
+                                        try { synchronized(sendLock) { writeFrame(dout, enc) } } catch (_: Exception) {}
+                                    }
+                                }
+                            } finally {
+                                img.close()
+                            }
+                        }, null)
+                        var camDev: android.hardware.camera2.CameraDevice? = null
+                        cm.openCamera(camId, object : android.hardware.camera2.CameraDevice.StateCallback() {
+                            override fun onOpened(camera: android.hardware.camera2.CameraDevice) {
+                                camDev = camera
+                                try {
+                                    val req = camera.createCaptureRequest(android.hardware.camera2.CameraDevice.TEMPLATE_PREVIEW).apply {
+                                        addTarget(reader.surface)
+                                    }
+                                    @Suppress("DEPRECATION")
+                                    camera.createCaptureSession(listOf(reader.surface), object : android.hardware.camera2.CameraCaptureSession.StateCallback() {
+                                        override fun onConfigured(session: android.hardware.camera2.CameraCaptureSession) {
+                                            try { session.setRepeatingRequest(req.build(), null, null) } catch (_: Exception) {}
+                                        }
+                                        override fun onConfigureFailed(session: android.hardware.camera2.CameraCaptureSession) {}
+                                    }, null)
+                                } catch (_: Exception) {}
+                            }
+                            override fun onDisconnected(camera: android.hardware.camera2.CameraDevice) { camera.close() }
+                            override fun onError(camera: android.hardware.camera2.CameraDevice, error: Int) { camera.close() }
+                        }, null)
+                        while (callRunning.get() && !sock.isClosed) { delay(200) }
+                        try { camDev?.close(); reader.close() } catch (_: Exception) {}
+                    }
+                } catch (_: Exception) {}
+            }
+        } else null
+
         try {
             sock.soTimeout = 10_000
             player?.play()
             while (callRunning.get() && !sock.isClosed) {
                 val frame = readFrame(din)
-                val pcm = crypto.decryptBytes(frame)
-                player?.write(pcm, 0, pcm.size)
+                val plain = crypto.decryptBytes(frame)
+                if (isVideo && plain.isNotEmpty() && plain[0] == '{'.code.toByte()) {
+                    try {
+                        val j = JSONObject(String(plain, Charsets.UTF_8))
+                        val dBytes = Base64.decode(j.optString("d"), Base64.DEFAULT)
+                        if (j.optString("t") == "A") {
+                            player?.write(dBytes, 0, dBytes.size)
+                        } else if (j.optString("t") == "V") {
+                            val bmp = BitmapFactory.decodeByteArray(dBytes, 0, dBytes.size)
+                            if (bmp != null) _voiceCall.update { it.copy(remoteVideoFrame = bmp) }
+                        }
+                    } catch (_: Exception) {}
+                } else {
+                    player?.write(plain, 0, plain.size)
+                }
             }
         } catch (_: Exception) {
         } finally {
             callRunning.set(false)
             sendJob.cancel()
+            videoJob?.cancel()
             try { recorder?.stop(); recorder?.release() } catch (_: Exception) {}
             try { player?.stop(); player?.release() } catch (_: Exception) {}
             endVoiceCall()
@@ -1423,7 +1511,8 @@ class LanEngine(private val context: Context) {
                     appendMessage(ch, ChatMessage(channelId = ch, sender = sName, content = "🎞️ [GIF: $gifName]", isMe = false, isBroadcast = isBcast))
                     writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACK")))
                 }
-                "VOICE_CALL_OFFER" -> {
+                "VOICE_CALL_OFFER", "VIDEO_CALL_OFFER" -> {
+                    val isVid = (mType == "VIDEO_CALL_OFFER")
                     val sName = msg.optString("sender", peerMap[senderIp]?.user ?: senderIp)
                     if (callRunning.get()) {
                         writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "BUSY")))
@@ -1437,9 +1526,10 @@ class LanEngine(private val context: Context) {
                         _voiceCall.value = VoiceCallState(
                             active = true,
                             incoming = true,
+                            isVideo = isVid,
                             peerIp = senderIp,
                             peerName = sName,
-                            statusText = "Incoming Voice Call from $sName"
+                            statusText = if (isVid) "Incoming Video Call from $sName" else "Incoming Voice Call from $sName"
                         )
                         latch.await(35, java.util.concurrent.TimeUnit.SECONDS)
                         pendingCallDecision = null
@@ -1447,7 +1537,7 @@ class LanEngine(private val context: Context) {
                             writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACCEPTED")))
                             keepOpen = true
                             activeCallSocket = sock
-                            runVoiceCallSession(sock, senderIp, sName)
+                            runVoiceCallSession(sock, senderIp, sName, isVid)
                         } else {
                             writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "DECLINED")))
                             _voiceCall.value = VoiceCallState()

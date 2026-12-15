@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Campaign
+import androidx.compose.material.icons.filled.Chat
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.EmojiEmotions
@@ -39,12 +40,14 @@ import androidx.compose.material.icons.filled.GroupAdd
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Tv
+import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -148,7 +151,7 @@ fun AeroMessengerApp(engine: LanEngine, externalChannel: MutableState<Pair<Strin
 
     Box(modifier = Modifier.fillMaxSize()) {
         if (selectedChannel == null) {
-            RosterScreen(
+            HomeTabsScreen(
                 engine = engine,
                 onOpenChat = { channelId, title ->
                     selectedChannel = channelId to title
@@ -174,9 +177,67 @@ fun AeroMessengerApp(engine: LanEngine, externalChannel: MutableState<Pair<Strin
     }
 }
 
+@Composable
+fun HomeTabsScreen(engine: LanEngine, onOpenChat: (String, String) -> Unit) {
+    var selectedTab by remember { mutableIntStateOf(0) } // 0=Chats, 1=Users, 2=Settings, 3=You
+    val settings by engine.settings.collectAsState()
+    val initials = settings.username.trim().split(" ").filter { it.isNotEmpty() }.take(2)
+        .joinToString("") { it.first().uppercaseChar().toString() }.ifEmpty { "AU" }
+
+    Scaffold(
+        bottomBar = {
+            NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                NavigationBarItem(
+                    selected = selectedTab == 0,
+                    onClick = { selectedTab = 0 },
+                    icon = { Icon(Icons.Default.Chat, contentDescription = "Chats") },
+                    label = { Text("Chats", fontSize = 11.sp) }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 1,
+                    onClick = { selectedTab = 1 },
+                    icon = { Icon(Icons.Default.People, contentDescription = "Users") },
+                    label = { Text("Users", fontSize = 11.sp) }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    icon = { Icon(Icons.Default.Settings, contentDescription = "Settings") },
+                    label = { Text("Settings", fontSize = 11.sp) }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 },
+                    icon = {
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(Color(settings.avatarColorHex)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(initials, color = Color.White, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        }
+                    },
+                    label = { Text("You", fontSize = 11.sp) }
+                )
+            }
+        }
+    ) { innerPadding ->
+        Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+            when (selectedTab) {
+                0 -> RosterScreen(engine = engine, onOpenChat = onOpenChat, showOnlyOnline = false)
+                1 -> RosterScreen(engine = engine, onOpenChat = onOpenChat, showOnlyOnline = true)
+                2 -> SettingsTabScreen(engine = engine, current = settings)
+                3 -> YouProfileTabScreen(engine = engine, current = settings)
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun RosterScreen(engine: LanEngine, onOpenChat: (String, String) -> Unit) {
+fun RosterScreen(engine: LanEngine, onOpenChat: (String, String) -> Unit, showOnlyOnline: Boolean = false) {
     val peers by engine.peers.collectAsState()
     val groups by engine.groups.collectAsState()
     val localIp by engine.localIp.collectAsState()
@@ -194,9 +255,10 @@ fun RosterScreen(engine: LanEngine, onOpenChat: (String, String) -> Unit) {
         }
     }
 
-    val filtered = remember(peers, search) {
-        if (search.isBlank()) peers
-        else peers.filter {
+    val filtered = remember(peers, search, showOnlyOnline) {
+        val base = if (showOnlyOnline) peers.filter { it.isOnline } else peers
+        if (search.isBlank()) base
+        else base.filter {
             it.user.contains(search, ignoreCase = true) ||
                 it.desk.contains(search, ignoreCase = true) ||
                 it.ip.contains(search, ignoreCase = true)
@@ -393,6 +455,12 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
         if (granted && isDirectPeer) engine.startVoiceCall(channelId, title)
     }
 
+    val videoCallLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { perms ->
+        val micOk = perms[Manifest.permission.RECORD_AUDIO] == true
+        val camOk = perms[Manifest.permission.CAMERA] == true
+        if (micOk && camOk && isDirectPeer) engine.startVideoCall(channelId, title)
+    }
+
     val micNoteLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
             recordingVoiceNote = true
@@ -428,6 +496,14 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
                             else micCallLauncher.launch(Manifest.permission.RECORD_AUDIO)
                         }) {
                             Icon(Icons.Default.Call, contentDescription = "Voice Call", tint = Color(0xFF22C55E))
+                        }
+                        IconButton(onClick = {
+                            val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                            val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                            if (hasMic && hasCam) engine.startVideoCall(channelId, title)
+                            else videoCallLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA))
+                        }) {
+                            Icon(Icons.Default.Videocam, contentDescription = "Video Call", tint = Color(0xFFA855F7))
                         }
                         IconButton(onClick = { engine.requestScreenShare(channelId, title) }) {
                             Icon(Icons.Default.Tv, contentDescription = "View Screen", tint = Color(0xFF38BDF8))
@@ -619,11 +695,23 @@ fun VoiceCallOverlay(engine: LanEngine, state: VoiceCallState) {
                 modifier = Modifier.padding(24.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text("🎙️ Voice Call", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color(0xFF38BDF8))
+                Text(if (state.isVideo) "📹 Video Call" else "🎙️ Voice Call", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color(0xFF38BDF8))
                 Spacer(Modifier.height(8.dp))
                 Text(state.peerName, fontSize = 20.sp, fontWeight = FontWeight.Bold, color = Color.White)
                 Spacer(Modifier.height(4.dp))
                 Text(state.statusText, fontSize = 13.sp, color = Color(0xFF94A3B8))
+                if (state.isVideo && state.remoteVideoFrame != null) {
+                    Spacer(Modifier.height(12.dp))
+                    Image(
+                        bitmap = state.remoteVideoFrame.asImageBitmap(),
+                        contentDescription = "Remote Video",
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(240.dp)
+                            .clip(RoundedCornerShape(12.dp)),
+                        contentScale = ContentScale.Crop
+                    )
+                }
                 Spacer(Modifier.height(24.dp))
 
                 if (state.incoming) {
@@ -1040,4 +1128,131 @@ fun AddManualIpDialog(engine: LanEngine, onDismiss: () -> Unit) {
             TextButton(onClick = onDismiss) { Text("Close") }
         }
     )
+}
+
+@Composable
+fun SettingsTabScreen(engine: LanEngine, current: AppSettings) {
+    var showFullSettings by remember { mutableStateOf(false) }
+    val updState by engine.updateState.collectAsState()
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text("Settings", fontSize = 26.sp, fontWeight = FontWeight.Bold)
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            shape = RoundedCornerShape(14.dp)
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("General & Appearance", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = Color(0xFF38BDF8))
+                SettingToggle("Dark Theme", current.darkTheme) { engine.updateSettings(current.copy(darkTheme = it)) }
+                SettingToggle("Sound Alerts", current.soundAlerts) { engine.updateSettings(current.copy(soundAlerts = it)) }
+                SettingToggle("Speakerphone by Default", current.speakerphoneByDefault) { engine.updateSettings(current.copy(speakerphoneByDefault = it)) }
+                SettingToggle("Auto-Accept Screen Share", current.autoAcceptScreenShare) { engine.updateSettings(current.copy(autoAcceptScreenShare = it)) }
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            shape = RoundedCornerShape(14.dp)
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Network & Security", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = Color(0xFF38BDF8))
+                SettingToggle("Auto-Reconnect on Network Change", current.autoReconnect) { engine.updateSettings(current.copy(autoReconnect = it)) }
+                OutlinedButton(onClick = { engine.restartNetwork() }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Reconnect Network Sockets")
+                }
+                Button(onClick = { showFullSettings = true }, modifier = Modifier.fillMaxWidth()) {
+                    Text("Edit Passphrase, License & Update URL")
+                }
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            shape = RoundedCornerShape(14.dp)
+        ) {
+            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("About & Updates (v${LanEngine.APP_VERSION})", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = Color(0xFF38BDF8))
+                Text("License: ${current.licenseTier}", fontSize = 13.sp)
+                Button(
+                    enabled = !updState.checking && !updState.downloading,
+                    onClick = { engine.checkForUpdates() },
+                    modifier = Modifier.fillMaxWidth()
+                ) { Text("Check for Updates") }
+                if (updState.statusText.isNotBlank()) {
+                    Text(updState.statusText, fontSize = 12.sp, color = Color(0xFF38BDF8))
+                }
+                if (updState.availableVersion != null && !updState.downloading) {
+                    Button(
+                        onClick = { engine.downloadAndInstallUpdate() },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF16A34A)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Download & Install v${updState.availableVersion}") }
+                }
+            }
+        }
+    }
+
+    if (showFullSettings) {
+        SettingsDialog(engine = engine, current = current, onDismiss = { showFullSettings = false })
+    }
+}
+
+@Composable
+fun YouProfileTabScreen(engine: LanEngine, current: AppSettings) {
+    var name by remember { mutableStateOf(current.username) }
+    var desk by remember { mutableStateOf(current.desk) }
+    var pass by remember { mutableStateOf(current.passphrase) }
+    var selectedColor by remember { mutableLongStateOf(current.avatarColorHex) }
+    val palette = listOf(0xFF0284C7L, 0xFF0D9488L, 0xFF16A34AL, 0xFFEA580CL, 0xFFDC2626L, 0xFF9333EAL)
+    val initials = name.trim().split(" ").filter { it.isNotEmpty() }.take(2)
+        .joinToString("") { it.first().uppercaseChar().toString() }.ifEmpty { "AU" }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Text("Choose how others will see you", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Box(
+            modifier = Modifier
+                .size(88.dp)
+                .clip(CircleShape)
+                .background(Color(selectedColor)),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(initials, color = Color.White, fontSize = 30.sp, fontWeight = FontWeight.Bold)
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            palette.forEach { hex ->
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(Color(hex))
+                        .clickable { selectedColor = hex }
+                )
+            }
+        }
+        OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Display Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(value = desk, onValueChange = { desk = it }, label = { Text("Desk / Device") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        OutlinedTextField(value = pass, onValueChange = { pass = it }, label = { Text("Network Password / Passphrase") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        Button(
+            onClick = {
+                engine.updateSettings(current.copy(username = name, desk = desk, passphrase = pass, avatarColorHex = selectedColor))
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Save Profile")
+        }
+    }
 }

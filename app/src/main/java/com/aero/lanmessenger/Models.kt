@@ -44,7 +44,8 @@ data class AppSettings(
     val autoReconnect: Boolean = true,
     val licenseKey: String = "",
     val licenseTier: String = "Free / Trial",
-    val updateUrl: String = "http://172.16.12.6:37022/android_version.json"
+    val updateUrl: String = "http://172.16.12.6:37022/android_version.json",
+    val avatarColorHex: Long = 0xFF16A34A
 )
 
 data class UpdateState(
@@ -60,11 +61,13 @@ data class UpdateState(
 data class VoiceCallState(
     val active: Boolean = false,
     val incoming: Boolean = false,
+    val isVideo: Boolean = false,
     val peerIp: String = "",
     val peerName: String = "",
     val statusText: String = "",
     val muted: Boolean = false,
-    val speakerOn: Boolean = true
+    val speakerOn: Boolean = true,
+    val remoteVideoFrame: Bitmap? = null
 )
 
 data class ScreenShareState(
