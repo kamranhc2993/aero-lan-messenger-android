@@ -70,6 +70,7 @@ class LanEngine(private val context: Context) {
         const val TCP_PORT = 37021
         const val APP_VERSION = "1.7.0"
         private const val VENDOR_PUB_HEX = "e3139d0c93b28649e0c789e7ea79d52e6352ac7b7108b2ecd31a906b1b2ab90b"
+        private const val HW_HASH_SALT = "AeroHW2026!Salt:"
         private const val PREFS_NAME = "aero_lan_prefs"
         private const val HISTORY_KEY = "chat_history_json"
         private const val GROUPS_KEY = "groups_json"
@@ -221,9 +222,44 @@ class LanEngine(private val context: Context) {
 
     // ==================== LICENSING ====================
 
+    private fun hashHardwareId(hwId: String): String {
+        val norm = hwId.trim().replace("-", ":").uppercase(Locale.US)
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest((HW_HASH_SALT + norm).toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
+
+    @SuppressLint("HardwareIds")
+    private fun getDeviceHardwareIds(): Set<String> {
+        val ids = mutableSetOf<String>()
+        try {
+            val androidId = android.provider.Settings.Secure.getString(
+                context.contentResolver,
+                android.provider.Settings.Secure.ANDROID_ID
+            )
+            if (!androidId.isNullOrBlank()) {
+                ids.add(androidId.trim().uppercase(Locale.US))
+            }
+        } catch (_: Exception) {}
+        try {
+            val ifaces = NetworkInterface.getNetworkInterfaces()
+            while (ifaces != null && ifaces.hasMoreElements()) {
+                val nif = ifaces.nextElement()
+                val mac = nif.hardwareAddress ?: continue
+                if (mac.size == 6) {
+                    val macStr = mac.joinToString(":") { "%02X".format(it) }
+                    if (macStr != "02:00:00:00:00:00" && !macStr.startsWith("00:00:00")) {
+                        ids.add(macStr)
+                    }
+                }
+            }
+        } catch (_: Exception) {}
+        return ids
+    }
+
     fun isLicensed(): Boolean = verifyEd25519License(_settings.value.licenseKey).first
 
-    private fun verifyEd25519License(rawKey: String): Triple<Boolean, String, String> {
+    private fun verifyEd25519License(rawKey: String, enforceHardware: Boolean = true): Triple<Boolean, String, String> {
         val keyStr = rawKey.trim()
         if (!keyStr.startsWith("AERO-LIC-")) {
             return Triple(false, "Free / Trial", "Invalid license key format (must start with AERO-LIC-).")
@@ -252,11 +288,27 @@ class LanEngine(private val context: Context) {
                 return Triple(false, "Free / Trial", "Invalid cryptographic signature.")
             }
             val json = JSONObject(String(rawPayload, Charsets.UTF_8))
-            val expires = json.optString("expires", "").trim()
-            if (expires.isNotEmpty() && !expires.equals("lifetime", ignoreCase = true) && !expires.equals("never", ignoreCase = true)) {
-                val expDate = SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(expires)
+
+            if (enforceHardware) {
+                val boundHwHash = json.optString("hw_hash", "").trim().lowercase(Locale.US)
+                val boundMac = json.optString("mac", "").trim().replace("-", ":").uppercase(Locale.US)
+                if (boundHwHash.isNotEmpty() || boundMac.isNotEmpty()) {
+                    val devIds = getDeviceHardwareIds()
+                    val devHashes = devIds.map { hashHardwareId(it) }.toSet()
+                    val hwOk = if (boundHwHash.isNotEmpty()) (boundHwHash in devHashes) else (boundMac in devIds)
+                    if (!hwOk) {
+                        return Triple(false, "Free / Trial", "Hardware Node Mismatch: This license is bound to another device.")
+                    }
+                }
+            }
+
+            val isLifetime = json.optBoolean("lifetime", false)
+            val expiresRaw = json.optString("expires_at", "").ifBlank { json.optString("expires", "") }.trim()
+            if (!isLifetime && expiresRaw.isNotEmpty() && !expiresRaw.equals("lifetime", ignoreCase = true) && !expiresRaw.equals("never", ignoreCase = true)) {
+                val datePart = expiresRaw.substringBefore("T")
+                val expDate = SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(datePart)
                 if (expDate != null && Date().after(Date(expDate.time + 86_400_000L))) {
-                    return Triple(false, "Free / Trial", "License expired on $expires.")
+                    return Triple(false, "Free / Trial", "License expired on $datePart.")
                 }
             }
             val rawTier = json.optString("tier", "personal").lowercase(Locale.US)
