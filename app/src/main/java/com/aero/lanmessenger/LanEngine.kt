@@ -69,6 +69,7 @@ class LanEngine(private val context: Context) {
         const val UDP_PORT = 37020
         const val TCP_PORT = 37021
         const val APP_VERSION = "1.7.0"
+        private const val VENDOR_PUB_HEX = "e3139d0c93b28649e0c789e7ea79d52e6352ac7b7108b2ecd31a906b1b2ab90b"
         private const val PREFS_NAME = "aero_lan_prefs"
         private const val HISTORY_KEY = "chat_history_json"
         private const val GROUPS_KEY = "groups_json"
@@ -220,19 +221,63 @@ class LanEngine(private val context: Context) {
 
     // ==================== LICENSING ====================
 
-    fun isLicensed(): Boolean = _settings.value.licenseKey.isNotBlank()
+    fun isLicensed(): Boolean = verifyEd25519License(_settings.value.licenseKey).first
+
+    private fun verifyEd25519License(rawKey: String): Triple<Boolean, String, String> {
+        val keyStr = rawKey.trim()
+        if (!keyStr.startsWith("AERO-LIC-")) {
+            return Triple(false, "Free / Trial", "Invalid license key format (must start with AERO-LIC-).")
+        }
+        val body = keyStr.removePrefix("AERO-LIC-")
+        val dotIdx = body.indexOf('.')
+        if (dotIdx <= 0 || dotIdx >= body.length - 1) {
+            return Triple(false, "Free / Trial", "Malformed license key structure.")
+        }
+        val pB64 = body.substring(0, dotIdx)
+        val sB64 = body.substring(dotIdx + 1)
+        return try {
+            val rawPayload = Base64.decode(pB64, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+            val sigBytes = Base64.decode(sB64, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+            val pubBytes = ByteArray(VENDOR_PUB_HEX.length / 2) { i ->
+                VENDOR_PUB_HEX.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+            val spec = net.i2p.crypto.eddsa.spec.EdDSANamedCurveTable.getByName("Ed25519")
+            val pubKey = net.i2p.crypto.eddsa.EdDSAPublicKey(
+                net.i2p.crypto.eddsa.spec.EdDSAPublicKeySpec(pubBytes, spec)
+            )
+            val verifier = net.i2p.crypto.eddsa.EdDSAEngine(java.security.MessageDigest.getInstance("SHA-512"))
+            verifier.initVerify(pubKey)
+            verifier.update(rawPayload)
+            if (!verifier.verify(sigBytes)) {
+                return Triple(false, "Free / Trial", "Invalid cryptographic signature.")
+            }
+            val json = JSONObject(String(rawPayload, Charsets.UTF_8))
+            val expires = json.optString("expires", "").trim()
+            if (expires.isNotEmpty() && !expires.equals("lifetime", ignoreCase = true) && !expires.equals("never", ignoreCase = true)) {
+                val expDate = SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(expires)
+                if (expDate != null && Date().after(Date(expDate.time + 86_400_000L))) {
+                    return Triple(false, "Free / Trial", "License expired on $expires.")
+                }
+            }
+            val rawTier = json.optString("tier", "personal").lowercase(Locale.US)
+            val tierLabel = when (rawTier) {
+                "corporate" -> "Corporate"
+                "professional" -> "Professional"
+                "business" -> "Business"
+                else -> "Starter / Team"
+            }
+            Triple(true, tierLabel, "Activated: $tierLabel")
+        } catch (e: Exception) {
+            Triple(false, "Free / Trial", "License verification failed: ${e.message ?: "invalid key"}")
+        }
+    }
 
     fun validateAndActivateLicense(rawKey: String): Pair<Boolean, String> {
-        val key = rawKey.trim().uppercase(Locale.US)
-        val tier = when {
-            key.startsWith("AERO-CORP-") && key.length >= 18 -> "Corporate Master"
-            key.startsWith("AERO-ENT-") && key.length >= 16 -> "Enterprise"
-            key.startsWith("AERO-STD-") && key.length >= 16 -> "Standard Pro"
-            else -> null
-        } ?: return false to "Invalid key format. Expected AERO-STD-..., AERO-ENT-..., or AERO-CORP-..."
-
-        updateSettings(_settings.value.copy(licenseKey = key, licenseTier = tier))
-        return true to "Activated: $tier"
+        val cleanKey = rawKey.trim()
+        val (ok, tier, msg) = verifyEd25519License(cleanKey)
+        if (!ok) return false to msg
+        updateSettings(_settings.value.copy(licenseKey = cleanKey, licenseTier = tier))
+        return true to msg
     }
 
     fun deactivateLicense() {
