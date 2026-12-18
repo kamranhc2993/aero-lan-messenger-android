@@ -41,6 +41,7 @@ data class AppSettings(
     val soundAlerts: Boolean = true,
     val speakerphoneByDefault: Boolean = true,
     val autoAcceptScreenShare: Boolean = false,
+    val autoAcceptFiles: Boolean = false,
     val autoReconnect: Boolean = true,
     val licenseKey: String = "",
     val licenseTier: String = "Free / Trial",
@@ -83,4 +84,12 @@ data class ScreenShareState(
     val allowControl: Boolean = false,
     val frame: Bitmap? = null,
     val statusText: String = ""
+)
+
+data class IncomingFileOfferState(
+    val active: Boolean = false,
+    val senderIp: String = "",
+    val senderName: String = "",
+    val filename: String = "",
+    val filesize: Long = 0L
 )

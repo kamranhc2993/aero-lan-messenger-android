@@ -169,6 +169,16 @@ fun AeroMessengerApp(engine: LanEngine, externalChannel: MutableState<Pair<Strin
     var selectedChannel by remember { mutableStateOf<Pair<String, String>?>(null) }
     val voiceCall by engine.voiceCall.collectAsState()
     val screenShare by engine.screenShare.collectAsState()
+    val incomingFile by engine.incomingFileOffer.collectAsState()
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            engine.acceptIncomingFileOffer(treeUri)
+        } else if (engine.incomingFileOffer.value.active) {
+            engine.declineIncomingFileOffer()
+        }
+    }
 
     LaunchedEffect(externalChannel.value) {
         externalChannel.value?.let {
@@ -206,6 +216,37 @@ fun AeroMessengerApp(engine: LanEngine, externalChannel: MutableState<Pair<Strin
 
         if (screenShare.active) {
             ScreenShareOverlay(engine = engine, state = screenShare)
+        }
+
+        if (incomingFile.active) {
+            val fsize = incomingFile.filesize
+            val sizeStr = when {
+                fsize >= 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f GB", fsize / (1024.0 * 1024.0 * 1024.0))
+                fsize >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", fsize / (1024.0 * 1024.0))
+                fsize > 0L -> "${maxOf(1L, fsize / 1024L)} KB"
+                else -> "Unknown size"
+            }
+            AlertDialog(
+                onDismissRequest = { engine.declineIncomingFileOffer() },
+                title = { Text("📥 Incoming File") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("${incomingFile.senderName} wants to send you:")
+                        Text("${incomingFile.filename} ($sizeStr)", fontWeight = FontWeight.Bold)
+                        Text("Choose where to save this file, or tap Save to Downloads.", fontSize = 12.sp, color = Color(0xFF94A3B8))
+                        OutlinedButton(
+                            onClick = { folderPickerLauncher.launch(null) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("📁 Choose Folder...") }
+                    }
+                },
+                confirmButton = {
+                    Button(onClick = { engine.acceptIncomingFileOffer(null) }) { Text("Save to Downloads") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { engine.declineIncomingFileOffer() }) { Text("Decline") }
+                }
+            )
         }
     }
 }
@@ -1655,6 +1696,7 @@ fun SettingsTabScreen(engine: LanEngine, current: AppSettings) {
                 SettingToggle("Sound Alerts", current.soundAlerts) { engine.updateSettings(current.copy(soundAlerts = it)) }
                 SettingToggle("Speakerphone by Default", current.speakerphoneByDefault) { engine.updateSettings(current.copy(speakerphoneByDefault = it)) }
                 SettingToggle("Auto-Accept Screen Share", current.autoAcceptScreenShare) { engine.updateSettings(current.copy(autoAcceptScreenShare = it)) }
+                SettingToggle("Auto-Accept Incoming Files", current.autoAcceptFiles) { engine.updateSettings(current.copy(autoAcceptFiles = it)) }
             }
         }
 

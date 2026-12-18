@@ -2,8 +2,13 @@ package com.aero.lanmessenger
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.os.Environment
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import java.io.BufferedOutputStream
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.PixelFormat
@@ -83,6 +88,22 @@ class LanEngine(private val context: Context) {
 
     private val _settings = MutableStateFlow(loadSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
+
+    private val _incomingFileOffer = MutableStateFlow(IncomingFileOfferState())
+    val incomingFileOffer: StateFlow<IncomingFileOfferState> = _incomingFileOffer.asStateFlow()
+    private var pendingFileDecision: ((Boolean, Uri?) -> Unit)? = null
+
+    fun acceptIncomingFileOffer(treeUri: Uri? = null) {
+        _incomingFileOffer.value = IncomingFileOfferState()
+        pendingFileDecision?.invoke(true, treeUri)
+        pendingFileDecision = null
+    }
+
+    fun declineIncomingFileOffer() {
+        _incomingFileOffer.value = IncomingFileOfferState()
+        pendingFileDecision?.invoke(false, null)
+        pendingFileDecision = null
+    }
 
     val username: String get() = _settings.value.username
     val desk: String get() = _settings.value.desk
@@ -184,6 +205,7 @@ class LanEngine(private val context: Context) {
             soundAlerts = prefs.getBoolean("sound_alerts", true),
             speakerphoneByDefault = prefs.getBoolean("speakerphone_default", true),
             autoAcceptScreenShare = prefs.getBoolean("auto_accept_screen", false),
+            autoAcceptFiles = prefs.getBoolean("auto_accept_files", false),
             autoReconnect = prefs.getBoolean("auto_reconnect", true),
             licenseKey = prefs.getString("license_key", "") ?: "",
             licenseTier = prefs.getString("license_tier", "Free / Trial") ?: "Free / Trial",
@@ -212,6 +234,7 @@ class LanEngine(private val context: Context) {
             .putBoolean("sound_alerts", clean.soundAlerts)
             .putBoolean("speakerphone_default", clean.speakerphoneByDefault)
             .putBoolean("auto_accept_screen", clean.autoAcceptScreenShare)
+            .putBoolean("auto_accept_files", clean.autoAcceptFiles)
             .putBoolean("auto_reconnect", clean.autoReconnect)
             .putString("license_key", clean.licenseKey)
             .putString("license_tier", clean.licenseTier)
@@ -708,50 +731,90 @@ class LanEngine(private val context: Context) {
             try {
                 val cr = context.contentResolver
                 var fileName = "file_${System.currentTimeMillis()}"
+                var fileSize = 0L
                 cr.query(uri, null, null, null, null)?.use { cursor ->
                     val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0 && cursor.moveToFirst()) {
-                        fileName = cursor.getString(idx) ?: fileName
+                    val szIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (cursor.moveToFirst()) {
+                        if (idx >= 0) fileName = cursor.getString(idx) ?: fileName
+                        if (szIdx >= 0) fileSize = cursor.getLong(szIdx)
                     }
                 }
-                val bytes = cr.openInputStream(uri)?.use { it.readBytes() } ?: return@launch
-                if (bytes.size > 20 * 1024 * 1024) return@launch
+                if (channelId == "all" || channelId.startsWith("group_")) return@launch
 
-                val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-                val enc = crypto.encryptJson(JSONObject().apply {
-                    put("type", "FILE_OFFER")
-                    put("sender", username)
-                    put("desk", desk)
-                    put("filename", fileName)
-                    put("filesize", bytes.size)
-                    put("data", b64)
-                    put("timestamp", System.currentTimeMillis() / 1000.0)
-                })
-                val ok = sendTcpFrameWithRetry(channelId, enc)
-                if (ok) {
+                val sock = Socket()
+                try {
+                    sock.connect(InetSocketAddress(channelId, TCP_PORT), 6000)
+                    sock.soTimeout = 95_000
+                    val dout = DataOutputStream(sock.getOutputStream())
+                    val din = DataInputStream(sock.getInputStream())
+
+                    val offerPayload = crypto.encryptJson(JSONObject().apply {
+                        put("type", "FILE_OFFER")
+                        put("offer_id", UUID.randomUUID().toString())
+                        put("filename", fileName)
+                        put("filesize", fileSize)
+                        put("sender", username)
+                        put("desk", desk)
+                        put("view_once", false)
+                    })
+                    writeFrame(dout, offerPayload)
+
+                    val respBytes = readFrame(din)
+                    val resp = crypto.decryptJson(respBytes)
+                    if (resp.optString("status") != "ACCEPTED") {
+                        val reason = resp.optString("reason", "Declined by recipient.")
+                        appendMessage(channelId, ChatMessage(channelId = channelId, sender = "System", content = "❌ File rejected: $reason", isMe = false, msgType = "system"))
+                        return@launch
+                    }
+
+                    sock.soTimeout = 0
+                    var sentBytes = 0L
+                    val buf = ByteArray(1024 * 1024)
+                    cr.openInputStream(uri)?.use { input ->
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            val chunk = if (read == buf.size) buf else buf.copyOf(read)
+                            writeFrame(dout, crypto.encryptBytes(chunk))
+                            sentBytes += read
+                        }
+                    }
+                    writeFrame(dout, ByteArray(0))
                     appendMessage(
                         channelId,
                         ChatMessage(
                             channelId = channelId,
                             sender = username,
-                            content = "📎 Sent file: $fileName (${bytes.size / 1024} KB)",
+                            content = "📎 Sent file: $fileName (${maxOf(1L, sentBytes / 1024L)} KB)",
                             isMe = true,
                             msgType = "file",
-                            fileSizeBytes = bytes.size.toLong()
+                            fileSizeBytes = sentBytes
                         )
                     )
+                } finally {
+                    try { sock.close() } catch (_: Exception) {}
                 }
-            } catch (_: Exception) {}
+            } catch (e: Exception) {
+                appendMessage(channelId, ChatMessage(channelId = channelId, sender = "System", content = "❌ File send failed: ${e.message ?: "Network error"}", isMe = false, msgType = "system"))
+            }
         }
     }
 
     fun openReceivedFile(path: String) {
         try {
-            val file = File(path)
-            if (!file.exists()) return
-            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-            val ext = file.extension.lowercase(Locale.US)
-            val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+            val uri: Uri
+            val mime: String
+            if (path.startsWith("content://")) {
+                uri = Uri.parse(path)
+                mime = context.contentResolver.getType(uri) ?: "*/*"
+            } else {
+                val file = File(path)
+                if (!file.exists()) return
+                uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                val ext = file.extension.lowercase(Locale.US)
+                mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "*/*"
+            }
             val intent = Intent(Intent.ACTION_VIEW).apply {
                 setDataAndType(uri, mime)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -2021,16 +2084,12 @@ class LanEngine(private val context: Context) {
                     val sName = msg.optString("sender", "Colleague")
                     val rawName = msg.optString("filename", "file.bin").replace("\\", "/")
                     val fname = File(rawName).name.ifBlank { "file.bin" }
+                    val fsize = msg.optLong("filesize", 0L)
                     val b64 = msg.optString("data", "")
-                    val dir = File(context.filesDir, "received_files").apply { mkdirs() }
-                    var out = File(dir, fname)
-                    if (out.exists()) {
-                        val dot = fname.lastIndexOf('.')
-                        val stem = if (dot > 0) fname.substring(0, dot) else fname
-                        val ext = if (dot > 0) fname.substring(dot) else ""
-                        out = File(dir, "${stem}_${System.currentTimeMillis()}${ext}")
-                    }
+
                     if (b64.isNotBlank()) {
+                        val dir = File(context.filesDir, "received_files").apply { mkdirs() }
+                        val out = File(dir, fname)
                         val bytes = Base64.decode(b64, Base64.DEFAULT)
                         out.writeBytes(bytes)
                         appendMessage(
@@ -2047,26 +2106,92 @@ class LanEngine(private val context: Context) {
                         )
                         writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACK")))
                     } else {
+                        var accepted = _settings.value.autoAcceptFiles
+                        var chosenTreeUri: Uri? = null
+                        if (!accepted) {
+                            val latch = java.util.concurrent.CountDownLatch(1)
+                            pendingFileDecision = { ok, tree ->
+                                accepted = ok
+                                chosenTreeUri = tree
+                                latch.countDown()
+                            }
+                            _incomingFileOffer.value = IncomingFileOfferState(
+                                active = true,
+                                senderIp = senderIp,
+                                senderName = sName,
+                                filename = fname,
+                                filesize = fsize
+                            )
+                            latch.await(85, java.util.concurrent.TimeUnit.SECONDS)
+                            if (_incomingFileOffer.value.active) {
+                                _incomingFileOffer.value = IncomingFileOfferState()
+                                pendingFileDecision = null
+                            }
+                        }
+
+                        if (!accepted) {
+                            writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "DECLINED").put("reason", "Declined by recipient.")))
+                            return
+                        }
+
+                        val ext = fname.substringAfterLast('.', "")
+                        val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext.lowercase(Locale.US)) ?: "application/octet-stream"
+                        var savedPathOrUri = ""
+                        var outStream: java.io.OutputStream? = null
+
+                        if (chosenTreeUri != null) {
+                            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(
+                                chosenTreeUri,
+                                DocumentsContract.getTreeDocumentId(chosenTreeUri)
+                            )
+                            val docUri = DocumentsContract.createDocument(context.contentResolver, parentDocUri, mime, fname)
+                            if (docUri != null) {
+                                outStream = context.contentResolver.openOutputStream(docUri)
+                                savedPathOrUri = docUri.toString()
+                            }
+                        }
+                        if (outStream == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            val cv = ContentValues().apply {
+                                put(MediaStore.Downloads.DISPLAY_NAME, fname)
+                                put(MediaStore.Downloads.MIME_TYPE, mime)
+                                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/AeroLAN")
+                            }
+                            val dlUri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv)
+                            if (dlUri != null) {
+                                outStream = context.contentResolver.openOutputStream(dlUri)
+                                savedPathOrUri = dlUri.toString()
+                            }
+                        }
+                        if (outStream == null) {
+                            val dir = File(context.filesDir, "received_files").apply { mkdirs() }
+                            val out = File(dir, fname)
+                            outStream = out.outputStream()
+                            savedPathOrUri = out.absolutePath
+                        }
+
+                        sock.soTimeout = 0
                         writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACCEPTED")))
                         var totalBytes = 0L
-                        out.outputStream().use { fos ->
+                        BufferedOutputStream(outStream, 524_288).use { bos ->
                             while (true) {
                                 val encChunk = readFrame(din)
                                 if (encChunk.isEmpty()) break
                                 val plainChunk = crypto.decryptBytes(encChunk)
-                                fos.write(plainChunk)
+                                bos.write(plainChunk)
                                 totalBytes += plainChunk.size
                             }
+                            bos.flush()
                         }
+                        val sizeStr = if (totalBytes >= 1024L * 1024L) "${totalBytes / (1024L * 1024L)} MB" else "${maxOf(1L, totalBytes / 1024L)} KB"
                         appendMessage(
                             senderIp,
                             ChatMessage(
                                 channelId = senderIp,
                                 sender = sName,
-                                content = "📎 Received file: $fname (${maxOf(1L, totalBytes / 1024L)} KB)",
+                                content = "📎 Received file: $fname ($sizeStr)",
                                 isMe = false,
                                 msgType = "file",
-                                filePath = out.absolutePath,
+                                filePath = savedPathOrUri,
                                 fileSizeBytes = totalBytes
                             )
                         )
@@ -2258,7 +2383,8 @@ class LanEngine(private val context: Context) {
 
     private fun readFrame(din: DataInputStream): ByteArray {
         val len = din.readInt()
-        if (len <= 0 || len > MAX_FRAME_SIZE) throw IllegalStateException("Invalid frame size: $len")
+        if (len == 0) return ByteArray(0)
+        if (len < 0 || len > MAX_FRAME_SIZE) throw IllegalStateException("Invalid frame size: $len")
         val buf = ByteArray(len)
         din.readFully(buf)
         return buf
