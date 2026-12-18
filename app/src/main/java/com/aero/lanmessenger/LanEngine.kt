@@ -187,6 +187,7 @@ class LanEngine(private val context: Context) {
             autoReconnect = prefs.getBoolean("auto_reconnect", true),
             licenseKey = prefs.getString("license_key", "") ?: "",
             licenseTier = prefs.getString("license_tier", "Free / Trial") ?: "Free / Trial",
+            isDelegatedLicense = prefs.getBoolean("is_delegated_license", false),
             updateUrl = prefs.getString("update_url", "http://172.16.12.6:37022/android_version.json")
                 ?: "http://172.16.12.6:37022/android_version.json",
             avatarColorHex = prefs.getLong("avatar_color", 0xFF16A34AL)
@@ -214,6 +215,7 @@ class LanEngine(private val context: Context) {
             .putBoolean("auto_reconnect", clean.autoReconnect)
             .putString("license_key", clean.licenseKey)
             .putString("license_tier", clean.licenseTier)
+            .putBoolean("is_delegated_license", clean.isDelegatedLicense)
             .putString("update_url", clean.updateUrl)
             .putLong("avatar_color", clean.avatarColorHex)
             .apply()
@@ -257,7 +259,10 @@ class LanEngine(private val context: Context) {
         return ids
     }
 
-    fun isLicensed(): Boolean = verifyEd25519License(_settings.value.licenseKey).first
+    fun isLicensed(): Boolean = verifyEd25519License(
+        _settings.value.licenseKey,
+        enforceHardware = !_settings.value.isDelegatedLicense
+    ).first
 
     private fun verifyEd25519License(rawKey: String, enforceHardware: Boolean = true): Triple<Boolean, String, String> {
         val keyStr = rawKey.trim()
@@ -328,12 +333,29 @@ class LanEngine(private val context: Context) {
         val cleanKey = rawKey.trim()
         val (ok, tier, msg) = verifyEd25519License(cleanKey)
         if (!ok) return false to msg
-        updateSettings(_settings.value.copy(licenseKey = cleanKey, licenseTier = tier))
+        updateSettings(_settings.value.copy(licenseKey = cleanKey, licenseTier = tier, isDelegatedLicense = false))
         return true to msg
     }
 
     fun deactivateLicense() {
-        updateSettings(_settings.value.copy(licenseKey = "", licenseTier = "Free / Trial"))
+        updateSettings(_settings.value.copy(licenseKey = "", licenseTier = "Free / Trial", isDelegatedLicense = false))
+    }
+
+    private fun onFloatingLicenseReceived(token: String, masterIp: String, masterUser: String) {
+        val cleanTok = token.trim()
+        if (cleanTok.isEmpty()) return
+        val currentKey = _settings.value.licenseKey.trim()
+        if (currentKey.isNotEmpty() && !_settings.value.isDelegatedLicense) {
+            if (verifyEd25519License(currentKey, enforceHardware = true).first) return
+        }
+        val (ok, tier, _) = verifyEd25519License(cleanTok, enforceHardware = false)
+        if (!ok) return
+        if (currentKey == cleanTok && _settings.value.isDelegatedLicense) return
+        updateSettings(_settings.value.copy(
+            licenseKey = cleanTok,
+            licenseTier = "$tier (Delegated)",
+            isDelegatedLicense = true
+        ))
     }
 
     // ==================== AUTO-UPDATES ====================
@@ -1788,6 +1810,10 @@ class LanEngine(private val context: Context) {
                 val respBytes = readFrame(DataInputStream(sock.getInputStream()))
                 val resp = crypto.decryptJson(respBytes)
                 if (resp.optString("type") == "HEARTBEAT_ACK") {
+                    val licTok = resp.optString("license_token", "").trim()
+                    if (licTok.isNotEmpty()) {
+                        onFloatingLicenseReceived(licTok, ip, resp.optString("user", "Master"))
+                    }
                     upsertPeer(
                         ip = ip,
                         user = resp.optString("user", peerMap[ip]?.user ?: ip),
@@ -1940,6 +1966,10 @@ class LanEngine(private val context: Context) {
 
             when (mType) {
                 "HEARTBEAT" -> {
+                    val licTok = msg.optString("license_token", "").trim()
+                    if (licTok.isNotEmpty()) {
+                        onFloatingLicenseReceived(licTok, senderIp, msg.optString("user", "Master"))
+                    }
                     writeFrame(dout, crypto.encryptJson(JSONObject().apply {
                         put("type", "HEARTBEAT_ACK")
                         put("user", username)

@@ -44,6 +44,7 @@ data class AppSettings(
     val autoReconnect: Boolean = true,
     val licenseKey: String = "",
     val licenseTier: String = "Free / Trial",
+    val isDelegatedLicense: Boolean = false,
     val updateUrl: String = "http://172.16.12.6:37022/android_version.json",
     val avatarColorHex: Long = 0xFF16A34A
 )
