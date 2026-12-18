@@ -1207,38 +1207,18 @@ fun ScreenShareOverlay(engine: LanEngine, state: ScreenShareState) {
     }
 
     if (state.isHosting) {
-        val context = LocalContext.current
-        val accEnabled = AeroAccessibilityService.instance != null
         AlertDialog(
             onDismissRequest = {},
             title = { Text("📺 Sharing Mobile Screen") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("${state.statusText}\n\nYou can switch to other apps — use the notification bar or tap Stop Sharing to end.")
-                    if (!accEnabled) {
-                        Text(
-                            "To let your colleague tap & swipe your screen remotely, enable 'Aero Remote Control' in Accessibility Settings.",
-                            fontSize = 12.sp,
-                            color = Color(0xFFFBBF24)
-                        )
-                    } else {
-                        Text("✅ Remote Touch Control is active.", fontSize = 12.sp, color = Color(0xFF4ADE80))
-                    }
-                }
+                Text("${state.statusText}\n\nYou can switch to other apps — use the notification bar or tap Stop Sharing to end.")
             },
             confirmButton = {
                 Button(
                     onClick = { engine.endScreenShare() },
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626))
                 ) { Text("Stop Sharing") }
-            },
-            dismissButton = if (!accEnabled) {
-                {
-                    OutlinedButton(onClick = {
-                        context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                    }) { Text("Enable Touch Control") }
-                }
-            } else null
+            }
         )
         return
     }

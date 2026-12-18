@@ -2019,26 +2019,58 @@ class LanEngine(private val context: Context) {
                 }
                 "FILE_OFFER" -> {
                     val sName = msg.optString("sender", "Colleague")
-                    val fname = msg.optString("filename", "file.bin").replace("/", "_")
+                    val rawName = msg.optString("filename", "file.bin").replace("\\", "/")
+                    val fname = File(rawName).name.ifBlank { "file.bin" }
                     val b64 = msg.optString("data", "")
+                    val dir = File(context.filesDir, "received_files").apply { mkdirs() }
+                    var out = File(dir, fname)
+                    if (out.exists()) {
+                        val dot = fname.lastIndexOf('.')
+                        val stem = if (dot > 0) fname.substring(0, dot) else fname
+                        val ext = if (dot > 0) fname.substring(dot) else ""
+                        out = File(dir, "${stem}_${System.currentTimeMillis()}${ext}")
+                    }
                     if (b64.isNotBlank()) {
                         val bytes = Base64.decode(b64, Base64.DEFAULT)
-                        val dir = File(context.filesDir, "received_files").apply { mkdirs() }
-                        val out = File(dir, fname).apply { writeBytes(bytes) }
+                        out.writeBytes(bytes)
                         appendMessage(
                             senderIp,
                             ChatMessage(
                                 channelId = senderIp,
                                 sender = sName,
-                                content = "📎 Received file: $fname (${bytes.size / 1024} KB)",
+                                content = "📎 Received file: $fname (${maxOf(1, bytes.size / 1024)} KB)",
                                 isMe = false,
                                 msgType = "file",
                                 filePath = out.absolutePath,
                                 fileSizeBytes = bytes.size.toLong()
                             )
                         )
+                        writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACK")))
+                    } else {
+                        writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACCEPTED")))
+                        var totalBytes = 0L
+                        out.outputStream().use { fos ->
+                            while (true) {
+                                val encChunk = readFrame(din)
+                                if (encChunk.isEmpty()) break
+                                val plainChunk = crypto.decryptBytes(encChunk)
+                                fos.write(plainChunk)
+                                totalBytes += plainChunk.size
+                            }
+                        }
+                        appendMessage(
+                            senderIp,
+                            ChatMessage(
+                                channelId = senderIp,
+                                sender = sName,
+                                content = "📎 Received file: $fname (${maxOf(1L, totalBytes / 1024L)} KB)",
+                                isMe = false,
+                                msgType = "file",
+                                filePath = out.absolutePath,
+                                fileSizeBytes = totalBytes
+                            )
+                        )
                     }
-                    writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACK")))
                 }
                 "VOICE_MEMO" -> {
                     val sName = msg.optString("sender", "Colleague")
