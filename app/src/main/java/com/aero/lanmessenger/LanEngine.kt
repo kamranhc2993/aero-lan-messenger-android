@@ -746,8 +746,13 @@ class LanEngine(private val context: Context) {
                 try {
                     sock.connect(InetSocketAddress(channelId, TCP_PORT), 6000)
                     sock.soTimeout = 95_000
-                    val dout = DataOutputStream(sock.getOutputStream())
-                    val din = DataInputStream(sock.getInputStream())
+                    runCatching {
+                        sock.sendBufferSize = 4 * 1024 * 1024
+                        sock.receiveBufferSize = 4 * 1024 * 1024
+                        sock.tcpNoDelay = true
+                    }
+                    val dout = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 524_288))
+                    val din = DataInputStream(java.io.BufferedInputStream(sock.getInputStream(), 524_288))
 
                     val offerPayload = crypto.encryptJson(JSONObject().apply {
                         put("type", "FILE_OFFER")
@@ -770,7 +775,7 @@ class LanEngine(private val context: Context) {
 
                     sock.soTimeout = 0
                     var sentBytes = 0L
-                    val buf = ByteArray(1024 * 1024)
+                    val buf = ByteArray(4 * 1024 * 1024)
                     cr.openInputStream(uri)?.use { input ->
                         while (true) {
                             val read = input.read(buf)
@@ -1456,8 +1461,8 @@ class LanEngine(private val context: Context) {
 
             sock.tcpNoDelay = true
             sock.soTimeout = 5_000
-            val din = DataInputStream(sock.getInputStream())
-            val dout = DataOutputStream(sock.getOutputStream())
+            val din = DataInputStream(java.io.BufferedInputStream(sock.getInputStream(), 524_288))
+            val dout = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 524_288))
 
             val recvThread = Thread {
                 try {
@@ -2009,8 +2014,8 @@ class LanEngine(private val context: Context) {
         try {
             sock.soTimeout = 15_000
             val senderIp = sock.inetAddress.hostAddress ?: return
-            val din = DataInputStream(sock.getInputStream())
-            val dout = DataOutputStream(sock.getOutputStream())
+            val din = DataInputStream(java.io.BufferedInputStream(sock.getInputStream(), 524_288))
+            val dout = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 524_288))
             val payload = readFrame(din)
             val msg = crypto.decryptJson(payload)
             val mType = msg.optString("type")
@@ -2170,6 +2175,11 @@ class LanEngine(private val context: Context) {
                         }
 
                         sock.soTimeout = 0
+                        runCatching {
+                            sock.receiveBufferSize = 4 * 1024 * 1024
+                            sock.sendBufferSize = 4 * 1024 * 1024
+                            sock.tcpNoDelay = true
+                        }
                         writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACCEPTED")))
                         var totalBytes = 0L
                         BufferedOutputStream(outStream, 524_288).use { bos ->
