@@ -73,7 +73,7 @@ class LanEngine(private val context: Context) {
     companion object {
         const val UDP_PORT = 37020
         const val TCP_PORT = 37021
-        const val APP_VERSION = "1.7.0"
+        const val APP_VERSION = "1.7.1"
         private const val VENDOR_PUB_HEX = "e3139d0c93b28649e0c789e7ea79d52e6352ac7b7108b2ecd31a906b1b2ab90b"
         private const val HW_HASH_SALT = "AeroHW2026!Salt:"
         private const val PREFS_NAME = "aero_lan_prefs"
@@ -92,6 +92,28 @@ class LanEngine(private val context: Context) {
     private val _incomingFileOffer = MutableStateFlow(IncomingFileOfferState())
     val incomingFileOffer: StateFlow<IncomingFileOfferState> = _incomingFileOffer.asStateFlow()
     private var pendingFileDecision: ((Boolean, Uri?) -> Unit)? = null
+
+    private val _fileTransfer = MutableStateFlow(FileTransferState())
+    val fileTransfer: StateFlow<FileTransferState> = _fileTransfer.asStateFlow()
+    private val fileTransferCancelled = AtomicBoolean(false)
+
+    fun cancelFileTransfer() {
+        fileTransferCancelled.set(true)
+    }
+
+    fun dismissFileTransfer() {
+        _fileTransfer.value = FileTransferState()
+    }
+
+    fun retryLastFileTransfer() {
+        val st = _fileTransfer.value
+        val uriStr = st.retryUriString
+        val ch = st.channelId
+        _fileTransfer.value = FileTransferState()
+        if (!uriStr.isNullOrBlank() && ch.isNotBlank()) {
+            sendFile(ch, Uri.parse(uriStr))
+        }
+    }
 
     fun acceptIncomingFileOffer(treeUri: Uri? = null) {
         _incomingFileOffer.value = IncomingFileOfferState()
@@ -727,11 +749,20 @@ class LanEngine(private val context: Context) {
 
     fun sendFile(channelId: String, uri: Uri) {
         if (channelId == "all" || groupMap.containsKey(channelId)) return
+        fileTransferCancelled.set(false)
         scope.launch {
+            var wakeLock: android.os.PowerManager.WakeLock? = null
+            var wifiLock: WifiManager.WifiLock? = null
+            var fileName = "file_${System.currentTimeMillis()}"
+            var fileSize = 0L
             try {
+                val pm = context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+                wakeLock = pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "AeroLAN::FileSend")?.apply { acquire(30 * 60 * 1000L) }
+                val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                @Suppress("DEPRECATION")
+                wifiLock = wm?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "AeroLAN::WifiSend")?.apply { acquire() }
+
                 val cr = context.contentResolver
-                var fileName = "file_${System.currentTimeMillis()}"
-                var fileSize = 0L
                 cr.query(uri, null, null, null, null)?.use { cursor ->
                     val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                     val szIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
@@ -741,6 +772,15 @@ class LanEngine(private val context: Context) {
                     }
                 }
                 if (channelId == "all" || channelId.startsWith("group_")) return@launch
+
+                _fileTransfer.value = FileTransferState(
+                    active = true,
+                    channelId = channelId,
+                    filename = fileName,
+                    isSending = true,
+                    bytesDone = 0L,
+                    totalBytes = fileSize
+                )
 
                 val sock = Socket()
                 try {
@@ -769,6 +809,7 @@ class LanEngine(private val context: Context) {
                     val resp = crypto.decryptJson(respBytes)
                     if (resp.optString("status") != "ACCEPTED") {
                         val reason = resp.optString("reason", "Declined by recipient.")
+                        _fileTransfer.value = FileTransferState()
                         appendMessage(channelId, ChatMessage(channelId = channelId, sender = "System", content = "❌ File rejected: $reason", isMe = false, msgType = "system"))
                         return@launch
                     }
@@ -776,22 +817,53 @@ class LanEngine(private val context: Context) {
                     sock.soTimeout = 0
                     var sentBytes = 0L
                     val buf = ByteArray(4 * 1024 * 1024)
+                    val startMs = System.currentTimeMillis()
+                    var lastUiMs = 0L
                     cr.openInputStream(uri)?.use { input ->
                         while (true) {
+                            if (fileTransferCancelled.get()) {
+                                _fileTransfer.value = FileTransferState()
+                                appendMessage(channelId, ChatMessage(channelId = channelId, sender = "System", content = "⚠️ File transfer cancelled: $fileName", isMe = false, msgType = "system"))
+                                return@launch
+                            }
                             val read = input.read(buf)
-                            if (read <= 0) break
+                            if (read < 0) break
+                            if (read == 0) continue
                             val chunk = if (read == buf.size) buf else buf.copyOf(read)
                             writeFrame(dout, crypto.encryptBytes(chunk))
                             sentBytes += read
+                            val nowMs = System.currentTimeMillis()
+                            if (nowMs - lastUiMs >= 250L || (fileSize > 0 && sentBytes >= fileSize)) {
+                                lastUiMs = nowMs
+                                val elapsedSec = maxOf(0.1, (nowMs - startMs) / 1000.0)
+                                val mbps = (sentBytes / (1024.0 * 1024.0)) / elapsedSec
+                                val eta = if (fileSize > sentBytes && mbps > 0.01) ((fileSize - sentBytes) / (1024.0 * 1024.0) / mbps).toLong() else 0L
+                                _fileTransfer.value = FileTransferState(
+                                    active = true,
+                                    channelId = channelId,
+                                    filename = fileName,
+                                    isSending = true,
+                                    bytesDone = sentBytes,
+                                    totalBytes = fileSize,
+                                    speedMbps = mbps,
+                                    etaSeconds = eta
+                                )
+                            }
                         }
+                    } ?: throw IllegalStateException("Cannot open selected file")
+
+                    if (fileSize > 0L && sentBytes < fileSize) {
+                        throw IllegalStateException("Incomplete read ($sentBytes / $fileSize bytes)")
                     }
                     writeFrame(dout, ByteArray(0))
+                    _fileTransfer.value = FileTransferState()
+                    val sizeStr = if (sentBytes >= 1024L * 1024L) String.format(Locale.US, "%.1f MB", sentBytes / (1024.0 * 1024.0)) else "${maxOf(1L, sentBytes / 1024L)} KB"
                     appendMessage(
                         channelId,
                         ChatMessage(
                             channelId = channelId,
                             sender = username,
-                            content = "📎 Sent file: $fileName (${maxOf(1L, sentBytes / 1024L)} KB)",
+                            content = "📎 Sent file: $fileName ($sizeStr)",
                             isMe = true,
                             msgType = "file",
                             fileSizeBytes = sentBytes
@@ -801,7 +873,20 @@ class LanEngine(private val context: Context) {
                     try { sock.close() } catch (_: Exception) {}
                 }
             } catch (e: Exception) {
-                appendMessage(channelId, ChatMessage(channelId = channelId, sender = "System", content = "❌ File send failed: ${e.message ?: "Network error"}", isMe = false, msgType = "system"))
+                val msg = e.message ?: "Network error"
+                _fileTransfer.value = FileTransferState(
+                    active = true,
+                    channelId = channelId,
+                    filename = fileName,
+                    isSending = true,
+                    totalBytes = fileSize,
+                    error = msg,
+                    retryUriString = uri.toString()
+                )
+                appendMessage(channelId, ChatMessage(channelId = channelId, sender = "System", content = "❌ File send interrupted ($fileName): $msg", isMe = false, msgType = "system"))
+            } finally {
+                runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
+                runCatching { if (wifiLock?.isHeld == true) wifiLock.release() }
             }
         }
     }
@@ -1338,9 +1423,8 @@ class LanEngine(private val context: Context) {
                 }))
                 val resp = crypto.decryptJson(readFrame(din))
                 if (resp.optString("status") == "ACCEPTED") {
-                    val allowCtrl = resp.optBoolean("allow_control", false)
                     activeScreenSocket = sock
-                    runScreenViewerLoop(sock, peerIp, peerName, allowCtrl)
+                    runScreenViewerLoop(sock, peerIp, peerName, false)
                 } else {
                     sock.close()
                     _screenShare.value = ScreenShareState()
@@ -1571,81 +1655,49 @@ class LanEngine(private val context: Context) {
     }
 
     fun sendRemoteTouch(event: String, normX: Float, normY: Float, button: String = "left") {
-        val sock = activeScreenSocket ?: return
-        if (!screenRunning.get() || !_screenShare.value.allowControl) return
-        scope.launch {
-            try {
-                val json = JSONObject().apply {
-                    put("type", "INPUT")
-                    put("event", event)
-                    put("x", normX.coerceIn(0f, 1f).toDouble())
-                    put("y", normY.coerceIn(0f, 1f).toDouble())
-                    if (event == "mouse_down" || event == "mouse_up") {
-                        put("button", button)
-                    }
-                }
-                val enc = crypto.encryptJson(json)
-                synchronized(screenSendLock) {
-                    writeFrame(DataOutputStream(sock.getOutputStream()), enc)
-                }
-            } catch (_: Exception) {}
-        }
+        // Remote control removed on Android (view-only)
     }
 
     fun sendRemoteKey(vkCode: Int) {
-        val sock = activeScreenSocket ?: return
-        if (!screenRunning.get() || !_screenShare.value.allowControl) return
-        scope.launch {
-            try {
-                for (ev in listOf("key_down", "key_up")) {
-                    val enc = crypto.encryptJson(JSONObject().apply {
-                        put("type", "INPUT")
-                        put("event", ev)
-                        put("vk", vkCode)
-                    })
-                    synchronized(screenSendLock) {
-                        writeFrame(DataOutputStream(sock.getOutputStream()), enc)
-                    }
-                }
-            } catch (_: Exception) {}
-        }
+        // Remote control removed on Android (view-only)
     }
 
     fun sendRemoteSwipe(x1: Float, y1: Float, x2: Float, y2: Float) {
-        val sock = activeScreenSocket ?: return
-        if (!screenRunning.get() || !_screenShare.value.allowControl) return
-        scope.launch {
-            try {
-                val enc = crypto.encryptJson(JSONObject().apply {
-                    put("type", "INPUT")
-                    put("event", "swipe")
-                    put("x1", x1.coerceIn(0f, 1f).toDouble())
-                    put("y1", y1.coerceIn(0f, 1f).toDouble())
-                    put("x2", x2.coerceIn(0f, 1f).toDouble())
-                    put("y2", y2.coerceIn(0f, 1f).toDouble())
-                })
-                synchronized(screenSendLock) {
-                    writeFrame(DataOutputStream(sock.getOutputStream()), enc)
-                }
-            } catch (_: Exception) {}
-        }
+        // Remote control removed on Android (view-only)
     }
 
     fun sendRemoteNav(action: String) {
-        val sock = activeScreenSocket ?: return
-        if (!screenRunning.get() || !_screenShare.value.allowControl) return
-        scope.launch {
-            try {
-                val enc = crypto.encryptJson(JSONObject().apply {
-                    put("type", "INPUT")
-                    put("event", "nav")
-                    put("action", action)
-                })
-                synchronized(screenSendLock) {
-                    writeFrame(DataOutputStream(sock.getOutputStream()), enc)
-                }
-            } catch (_: Exception) {}
+        // Remote control removed on Android (view-only)
+    }
+
+    fun runConnectionDiagnostics(): String {
+        val sb = StringBuilder()
+        val myIp = _localIp.value
+        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val wifiEnabled = wm?.isWifiEnabled == true
+        val proxyHost = System.getProperty("http.proxyHost") ?: System.getProperty("https.proxyHost")
+        sb.appendLine("Local IP: $myIp")
+        sb.appendLine("Wi-Fi Enabled: ${if (wifiEnabled) "Yes" else "No"}")
+        sb.appendLine("Proxy Detected: ${proxyHost ?: "None"}")
+        val targets = (peerMap.keys + manualIps).filter { it != myIp && !it.startsWith("127.") }.distinct()
+        if (targets.isEmpty()) {
+            sb.appendLine("Known Peers: None discovered yet.")
+            sb.appendLine("\nLikely causes:")
+            sb.appendLine("• Different Wi-Fi/subnet or Guest Wi-Fi with AP Isolation enabled")
+            sb.appendLine("• Windows Firewall blocking UDP 37020 / TCP 37021")
+            sb.appendLine("• Mismatched Workspace Passphrase")
+        } else {
+            sb.appendLine("Reachability (TCP $TCP_PORT):")
+            targets.take(5).forEach { ip ->
+                val ok = runCatching {
+                    Socket().use { s -> s.connect(InetSocketAddress(ip, TCP_PORT), 1200) }
+                    true
+                }.getOrDefault(false)
+                val name = peerMap[ip]?.user ?: ip
+                sb.appendLine("• $name: ${if (ok) "Connected ✅" else "Unreachable ❌ (Check firewall/AP isolation)"}")
+            }
         }
+        return sb.toString().trim()
     }
 
     fun endScreenShare() {
@@ -2181,30 +2233,69 @@ class LanEngine(private val context: Context) {
                             sock.tcpNoDelay = true
                         }
                         writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACCEPTED")))
+                        val pm = context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+                        val recvWake = pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "AeroLAN::FileRecv")?.apply { acquire(30 * 60 * 1000L) }
                         var totalBytes = 0L
-                        BufferedOutputStream(outStream, 524_288).use { bos ->
-                            while (true) {
-                                val encChunk = readFrame(din)
-                                if (encChunk.isEmpty()) break
-                                val plainChunk = crypto.decryptBytes(encChunk)
-                                bos.write(plainChunk)
-                                totalBytes += plainChunk.size
-                            }
-                            bos.flush()
-                        }
-                        val sizeStr = if (totalBytes >= 1024L * 1024L) "${totalBytes / (1024L * 1024L)} MB" else "${maxOf(1L, totalBytes / 1024L)} KB"
-                        appendMessage(
-                            senderIp,
-                            ChatMessage(
-                                channelId = senderIp,
-                                sender = sName,
-                                content = "📎 Received file: $fname ($sizeStr)",
-                                isMe = false,
-                                msgType = "file",
-                                filePath = savedPathOrUri,
-                                fileSizeBytes = totalBytes
-                            )
+                        val rxStartMs = System.currentTimeMillis()
+                        var rxLastUiMs = 0L
+                        _fileTransfer.value = FileTransferState(
+                            active = true,
+                            channelId = senderIp,
+                            filename = fname,
+                            isSending = false,
+                            bytesDone = 0L,
+                            totalBytes = fsize
                         )
+                        try {
+                            BufferedOutputStream(outStream, 524_288).use { bos ->
+                                while (true) {
+                                    if (fileTransferCancelled.get()) throw IllegalStateException("Cancelled by user")
+                                    val encChunk = readFrame(din)
+                                    if (encChunk.isEmpty()) break
+                                    val plainChunk = crypto.decryptBytes(encChunk)
+                                    bos.write(plainChunk)
+                                    totalBytes += plainChunk.size
+                                    val nowMs = System.currentTimeMillis()
+                                    if (nowMs - rxLastUiMs >= 250L || (fsize > 0 && totalBytes >= fsize)) {
+                                        rxLastUiMs = nowMs
+                                        val elapsedSec = maxOf(0.1, (nowMs - rxStartMs) / 1000.0)
+                                        val mbps = (totalBytes / (1024.0 * 1024.0)) / elapsedSec
+                                        val eta = if (fsize > totalBytes && mbps > 0.01) ((fsize - totalBytes) / (1024.0 * 1024.0) / mbps).toLong() else 0L
+                                        _fileTransfer.value = FileTransferState(
+                                            active = true,
+                                            channelId = senderIp,
+                                            filename = fname,
+                                            isSending = false,
+                                            bytesDone = totalBytes,
+                                            totalBytes = fsize,
+                                            speedMbps = mbps,
+                                            etaSeconds = eta
+                                        )
+                                    }
+                                }
+                                bos.flush()
+                            }
+                        } finally {
+                            runCatching { if (recvWake?.isHeld == true) recvWake.release() }
+                            _fileTransfer.value = FileTransferState()
+                        }
+                        if (fsize > 0L && totalBytes < fsize) {
+                            appendMessage(senderIp, ChatMessage(channelId = senderIp, sender = "System", content = "❌ Incomplete file received ($fname): $totalBytes / $fsize bytes", isMe = false, msgType = "system"))
+                        } else {
+                            val sizeStr = if (totalBytes >= 1024L * 1024L) String.format(Locale.US, "%.1f MB", totalBytes / (1024.0 * 1024.0)) else "${maxOf(1L, totalBytes / 1024L)} KB"
+                            appendMessage(
+                                senderIp,
+                                ChatMessage(
+                                    channelId = senderIp,
+                                    sender = sName,
+                                    content = "📎 Received file: $fname ($sizeStr)",
+                                    isMe = false,
+                                    msgType = "file",
+                                    filePath = savedPathOrUri,
+                                    fileSizeBytes = totalBytes
+                                )
+                            )
+                        }
                     }
                 }
                 "VOICE_MEMO" -> {

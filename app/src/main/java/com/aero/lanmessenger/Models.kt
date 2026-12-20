@@ -93,3 +93,16 @@ data class IncomingFileOfferState(
     val filename: String = "",
     val filesize: Long = 0L
 )
+
+data class FileTransferState(
+    val active: Boolean = false,
+    val channelId: String = "",
+    val filename: String = "",
+    val isSending: Boolean = true,
+    val bytesDone: Long = 0L,
+    val totalBytes: Long = 0L,
+    val speedMbps: Double = 0.0,
+    val etaSeconds: Long = 0L,
+    val error: String? = null,
+    val retryUriString: String? = null
+)

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Block cleartext HTTP across all public domains and internet traffic.
+         LAN UDP 37020 / TCP 37021 use raw AES-256-GCM sockets (unaffected by HTTP cleartext rules). -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

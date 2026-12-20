@@ -50,6 +50,7 @@ import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
@@ -345,8 +346,13 @@ fun RosterScreen(engine: LanEngine, onOpenChat: (String, String) -> Unit, showOn
             TopAppBar(
                 title = {
                     Column {
-                        Text("${settings.username} (${settings.desk})", fontSize = 15.sp, fontWeight = FontWeight.Bold, maxLines = 1)
-                        Text("IP: $localIp • v${LanEngine.APP_VERSION} • ${settings.licenseTier}", fontSize = 10.sp, color = Color(0xFF94A3B8))
+                        Text(
+                            "${truncateLabel(settings.username, 10)} (${truncateLabel(settings.desk, 8)})",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1
+                        )
+                        Text("v${LanEngine.APP_VERSION} • ${settings.licenseTier}", fontSize = 10.sp, color = Color(0xFF94A3B8))
                     }
                 },
                 actions = {
@@ -461,13 +467,19 @@ fun RosterScreen(engine: LanEngine, onOpenChat: (String, String) -> Unit, showOn
                         peer.status == "Away" -> Color(0xFFF59E0B)
                         else -> Color(0xFF22C55E)
                     }
+                    var peerDetailsOpen by remember(peer.ip) { mutableStateOf(false) }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
                             .background(MaterialTheme.colorScheme.surface)
-                            .clickable { onOpenChat(peer.ip, "${peer.user} • ${peer.desk}") }
-                            .padding(12.dp),
+                            .clickable {
+                                onOpenChat(
+                                    peer.ip,
+                                    "${truncateLabel(peer.user, 10)} • ${truncateLabel(peer.desk, 8)}"
+                                )
+                            }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Box(
@@ -479,19 +491,51 @@ fun RosterScreen(engine: LanEngine, onOpenChat: (String, String) -> Unit, showOn
                         Spacer(Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "${peer.user} • ${peer.desk}",
+                                text = "${truncateLabel(peer.user, 10)} • ${truncateLabel(peer.desk, 8)}",
                                 fontWeight = FontWeight.SemiBold,
-                                fontSize = 14.sp
+                                fontSize = 14.sp,
+                                maxLines = 1
                             )
                             Text(
-                                text = "${peer.ip} • ${if (peer.isOnline) peer.status else "Offline"} • v${peer.version}",
+                                text = "${if (peer.isOnline) peer.status else "Offline"} • v${peer.version}",
                                 fontSize = 11.sp,
-                                color = Color(0xFF94A3B8)
+                                color = Color(0xFF94A3B8),
+                                maxLines = 1
                             )
                         }
                         if (count > 0) {
                             Badge { Text("$count") }
+                            Spacer(Modifier.width(4.dp))
                         }
+                        IconButton(
+                            onClick = { peerDetailsOpen = true },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.MoreVert,
+                                contentDescription = "Peer Details",
+                                tint = Color(0xFF94A3B8),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    if (peerDetailsOpen) {
+                        AlertDialog(
+                            onDismissRequest = { peerDetailsOpen = false },
+                            title = { Text("Station Details") },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("Name: ${peer.user}", fontSize = 13.sp)
+                                    Text("Desk / Station: ${peer.desk}", fontSize = 13.sp)
+                                    Text("IP Address: ${peer.ip}", fontSize = 13.sp)
+                                    Text("Status: ${if (peer.isOnline) peer.status else "Offline"}", fontSize = 13.sp)
+                                    Text("App Version: v${peer.version}", fontSize = 13.sp)
+                                }
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { peerDetailsOpen = false }) { Text("Close") }
+                            }
+                        )
                     }
                 }
             }
@@ -602,6 +646,11 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
     val rawMessages = allMessages[channelId].orEmpty()
     var searchQuery by remember { mutableStateOf("") }
     var showSearch by remember { mutableStateOf(false) }
+    var showPeerDetails by remember { mutableStateOf(false) }
+    var diagDialogText by remember { mutableStateOf<String?>(null) }
+    val peers by engine.peers.collectAsState()
+    val directPeer = remember(peers, channelId) { peers.firstOrNull { it.ip == channelId } }
+    val transferState by engine.fileTransfer.collectAsState()
     val messages = remember(rawMessages, searchQuery) {
         if (searchQuery.isBlank()) rawMessages
         else rawMessages.filter { it.content.contains(searchQuery, ignoreCase = true) }
@@ -685,7 +734,7 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
                                     }
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("🖥️ View / Control Desktop Screen") },
+                                    text = { Text("🖥️ View Desktop Screen (View Only)") },
                                     onClick = {
                                         showScreenMenu = false
                                         engine.requestScreenShare(channelId, title)
@@ -754,6 +803,28 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
                     IconButton(onClick = { engine.clearChannelHistory(channelId) }) {
                         Icon(Icons.Default.Delete, contentDescription = "Clear History")
                     }
+                    var showChatMore by remember { mutableStateOf(false) }
+                    Box {
+                        IconButton(onClick = { showChatMore = true }) {
+                            Icon(Icons.Default.MoreVert, contentDescription = "Chat Options")
+                        }
+                        DropdownMenu(expanded = showChatMore, onDismissRequest = { showChatMore = false }) {
+                            DropdownMenuItem(
+                                text = { Text("ℹ️ Peer / Station Details") },
+                                onClick = {
+                                    showChatMore = false
+                                    showPeerDetails = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("🔍 Test Connection") },
+                                onClick = {
+                                    showChatMore = false
+                                    diagDialogText = engine.runConnectionDiagnostics()
+                                }
+                            )
+                        }
+                    }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface)
             )
@@ -775,6 +846,61 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
                         .fillMaxWidth()
                         .padding(horizontal = 10.dp, vertical = 4.dp)
                 )
+            }
+            if ((transferState.active || transferState.error != null) && transferState.channelId == channelId) {
+                val pct = if (transferState.totalBytes > 0L) {
+                    ((transferState.bytesDone.toDouble() / transferState.totalBytes.toDouble()) * 100.0).toInt().coerceIn(0, 100)
+                } else 0
+                val etaStr = if (transferState.etaSeconds > 0) "${transferState.etaSeconds}s left" else "calculating..."
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surface)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = if (transferState.error != null) "Transfer failed: ${transferState.filename}"
+                            else if (transferState.isSending) "Sending ${transferState.filename} ($pct%)"
+                            else "Receiving ${transferState.filename} ($pct%)",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1
+                        )
+                        if (transferState.active) {
+                            TextButton(
+                                onClick = { engine.cancelFileTransfer() },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) { Text("Cancel", color = Color(0xFFEF4444), fontSize = 12.sp) }
+                        } else {
+                            if (transferState.isSending && transferState.retryUriString != null) {
+                                TextButton(
+                                    onClick = { engine.retryLastFileTransfer() },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                ) { Text("Retry", color = Color(0xFF38BDF8), fontSize = 12.sp) }
+                            }
+                            TextButton(
+                                onClick = { engine.dismissFileTransfer() },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                            ) { Text("Dismiss", fontSize = 12.sp) }
+                        }
+                    }
+                    if (transferState.active) {
+                        LinearProgressIndicator(
+                            progress = { if (transferState.totalBytes > 0L) (transferState.bytesDone.toFloat() / transferState.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            text = "${formatTransferBytes(transferState.bytesDone)} / ${formatTransferBytes(transferState.totalBytes)} • ${"%.1f".format(transferState.speedMbps)} MB/s • $etaStr",
+                            fontSize = 11.sp,
+                            color = Color(0xFF94A3B8)
+                        )
+                    } else if (transferState.error != null) {
+                        Text(transferState.error ?: "", fontSize = 11.sp, color = Color(0xFFEF4444))
+                    }
+                }
             }
 
             LazyColumn(
@@ -896,6 +1022,41 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
                 }
             }
         }
+    }
+
+    if (showPeerDetails) {
+        AlertDialog(
+            onDismissRequest = { showPeerDetails = false },
+            title = { Text("Station Details") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (directPeer != null) {
+                        Text("Name: ${directPeer.user}", fontSize = 13.sp)
+                        Text("Desk / Station: ${directPeer.desk}", fontSize = 13.sp)
+                        Text("IP Address: ${directPeer.ip}", fontSize = 13.sp)
+                        Text("Status: ${if (directPeer.isOnline) directPeer.status else "Offline"}", fontSize = 13.sp)
+                        Text("App Version: v${directPeer.version}", fontSize = 13.sp)
+                    } else {
+                        Text("Channel: $title", fontSize = 13.sp)
+                        Text("ID: $channelId", fontSize = 13.sp)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showPeerDetails = false }) { Text("Close") }
+            }
+        )
+    }
+
+    diagDialogText?.let { msg ->
+        AlertDialog(
+            onDismissRequest = { diagDialogText = null },
+            title = { Text("Connection Diagnostics") },
+            text = { Text(msg, fontSize = 12.sp) },
+            confirmButton = {
+                TextButton(onClick = { diagDialogText = null }) { Text("OK") }
+            }
+        )
     }
 }
 
@@ -1289,134 +1450,29 @@ fun ScreenShareOverlay(engine: LanEngine, state: ScreenShareState) {
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("📺 ${state.peerName}", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                    Text(state.statusText, color = if (state.allowControl) Color(0xFF4ADE80) else Color(0xFF94A3B8), fontSize = 11.sp)
-                }
-                if (state.allowControl) {
-                    IconButton(onClick = { engine.sendRemoteNav("back") }) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color(0xFF94A3B8))
-                    }
-                    TextButton(onClick = { engine.sendRemoteNav("home") }, contentPadding = PaddingValues(horizontal = 6.dp)) {
-                        Text("Home", color = Color(0xFF38BDF8), fontSize = 11.sp)
-                    }
-                    TextButton(onClick = { engine.sendRemoteNav("recents") }, contentPadding = PaddingValues(horizontal = 6.dp)) {
-                        Text("Apps", color = Color(0xFF38BDF8), fontSize = 11.sp)
-                    }
-                    IconButton(onClick = { showKeyInput = !showKeyInput }) {
-                        Icon(Icons.Default.Keyboard, contentDescription = "Send Keys", tint = Color(0xFF38BDF8))
-                    }
+                    Text(state.statusText, color = Color(0xFF94A3B8), fontSize = 11.sp)
                 }
                 IconButton(onClick = { engine.endScreenShare() }) {
                     Icon(Icons.Default.Close, contentDescription = "Close", tint = Color(0xFFEF4444))
                 }
             }
 
-            if (showKeyInput && state.allowControl) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(Color(0xFF1E293B))
-                        .padding(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedTextField(
-                        value = keyDraft,
-                        onValueChange = { keyDraft = it },
-                        placeholder = { Text("Type text to send...", fontSize = 12.sp) },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Button(onClick = {
-                        keyDraft.uppercase(Locale.US).forEach { ch ->
-                            val code = ch.code
-                            if (code in 32..90) engine.sendRemoteKey(code)
-                        }
-                        keyDraft = ""
-                    }) { Text("Type") }
-                    Spacer(Modifier.width(4.dp))
-                    OutlinedButton(onClick = { engine.sendRemoteKey(0x0D) }) { Text("Enter") }
-                }
-            }
-
             val bmp = state.frame
-            fun toNorm(ptX: Float, ptY: Float): Pair<Float, Float> {
-                val bw = boxSize.width.coerceAtLeast(1).toFloat()
-                val bh = boxSize.height.coerceAtLeast(1).toFloat()
-                val ux = ((ptX - bw / 2f - offsetX) / scale) + bw / 2f
-                val uy = ((ptY - bh / 2f - offsetY) / scale) + bh / 2f
-                if (bmp == null || bmp.width <= 0 || bmp.height <= 0) {
-                    return (ux / bw).coerceIn(0f, 1f) to (uy / bh).coerceIn(0f, 1f)
-                }
-                val imgAspect = bmp.width.toFloat() / bmp.height.toFloat()
-                val boxAspect = bw / bh
-                val fittedW: Float
-                val fittedH: Float
-                if (imgAspect > boxAspect) {
-                    fittedW = bw
-                    fittedH = bw / imgAspect
-                } else {
-                    fittedH = bh
-                    fittedW = bh * imgAspect
-                }
-                val left = (bw - fittedW) / 2f
-                val top = (bh - fittedH) / 2f
-                val nx = ((ux - left) / fittedW).coerceIn(0f, 1f)
-                val ny = ((uy - top) / fittedH).coerceIn(0f, 1f)
-                return nx to ny
-            }
 
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
                     .onSizeChanged { boxSize = it }
-                    .pointerInput(state.allowControl, boxSize, bmp, scale, offsetX, offsetY) {
-                        if (state.allowControl) {
-                            detectTapGestures { offset ->
-                                val (nx, ny) = toNorm(offset.x, offset.y)
-                                engine.sendRemoteTouch("mouse_down", nx, ny, "left")
-                                engine.sendRemoteTouch("mouse_up", nx, ny, "left")
-                            }
-                        }
-                    }
-                    .pointerInput(state.allowControl, boxSize, bmp, scale, offsetX, offsetY) {
-                        if (state.allowControl && scale <= 1.05f) {
-                            var startX = 0f
-                            var startY = 0f
-                            var curX = 0f
-                            var curY = 0f
-                            detectDragGestures(
-                                onDragStart = { start ->
-                                    startX = start.x
-                                    startY = start.y
-                                    curX = start.x
-                                    curY = start.y
-                                },
-                                onDrag = { change, dragAmount ->
-                                    change.consume()
-                                    curX += dragAmount.x
-                                    curY += dragAmount.y
-                                },
-                                onDragEnd = {
-                                    val dx = curX - startX
-                                    val dy = curY - startY
-                                    if (dx * dx + dy * dy > 400f) {
-                                        val (x1, y1) = toNorm(startX, startY)
-                                        val (x2, y2) = toNorm(curX, curY)
-                                        engine.sendRemoteSwipe(x1, y1, x2, y2)
-                                    }
-                                }
-                            )
-                        } else {
-                            detectTransformGestures { _, pan, zoom, _ ->
-                                scale = (scale * zoom).coerceIn(1f, 4f)
-                                if (scale > 1f) {
-                                    offsetX += pan.x
-                                    offsetY += pan.y
-                                } else {
-                                    offsetX = 0f
-                                    offsetY = 0f
-                                }
+                    .pointerInput(boxSize, bmp, scale, offsetX, offsetY) {
+                        detectTransformGestures { _, pan, zoom, _ ->
+                            scale = (scale * zoom).coerceIn(1f, 4f)
+                            if (scale > 1f) {
+                                offsetX += pan.x
+                                offsetY += pan.y
+                            } else {
+                                offsetX = 0f
+                                offsetY = 0f
                             }
                         }
                     },
@@ -1541,6 +1597,16 @@ fun SettingsDialog(engine: LanEngine, current: AppSettings, onDismiss: () -> Uni
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Reconnect Network Sockets")
+                }
+                var diagResult by remember { mutableStateOf<String?>(null) }
+                OutlinedButton(
+                    onClick = { diagResult = engine.runConnectionDiagnostics() },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("🔍 Test Connection & Checklist")
+                }
+                diagResult?.let { msg ->
+                    Text(msg, fontSize = 11.sp, color = Color(0xFF94A3B8))
                 }
             }
         },
@@ -1798,4 +1864,14 @@ fun YouProfileTabScreen(engine: LanEngine, current: AppSettings) {
             Text("Save Profile")
         }
     }
+}
+
+private fun truncateLabel(s: String, maxLen: Int): String {
+    val clean = s.trim()
+    return if (clean.length <= maxLen) clean else clean.take(maxLen)
+}
+
+private fun formatTransferBytes(bytes: Long): String {
+    val mb = bytes / (1024.0 * 1024.0)
+    return if (mb >= 1024.0) "${"%.2f".format(mb / 1024.0)} GB" else "${"%.1f".format(mb)} MB"
 }
