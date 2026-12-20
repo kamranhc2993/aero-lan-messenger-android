@@ -43,6 +43,7 @@ data class AppSettings(
     val autoAcceptScreenShare: Boolean = false,
     val autoAcceptFiles: Boolean = false,
     val autoReconnect: Boolean = true,
+    val showBackgroundNotification: Boolean = false,
     val licenseKey: String = "",
     val licenseTier: String = "Free / Trial",
     val isDelegatedLicense: Boolean = false,

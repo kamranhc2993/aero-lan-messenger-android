@@ -109,8 +109,12 @@ class MainActivity : ComponentActivity() {
             mediaProjectionCallback = null
             cb?.invoke(res.resultCode, res.data)
         }
-        AeroLanService.ensureStarted(applicationContext)
         engine = AeroLanService.getEngine(applicationContext)
+        if (engine.settings.value.showBackgroundNotification) {
+            AeroLanService.ensureStarted(applicationContext)
+        } else {
+            engine.start()
+        }
         engine.onRequestMediaProjection = { cb ->
             runOnUiThread {
                 mediaProjectionCallback = cb
@@ -742,49 +746,59 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
                                 )
                             }
                         }
-                        val blockedVer by engine.blockedVersion.collectAsState()
-                        val isBlocked = remember(blockedVer, channelId) { engine.isPeerBlocked(channelId) }
-                        var showBlockMenu by remember { mutableStateOf(false) }
-                        Box {
-                            IconButton(onClick = { showBlockMenu = true }) {
-                                Icon(
-                                    Icons.Default.Block,
-                                    contentDescription = "Block Peer",
-                                    tint = if (isBlocked) Color(0xFFEF4444) else Color(0xFF94A3B8)
-                                )
-                            }
-                            DropdownMenu(expanded = showBlockMenu, onDismissRequest = { showBlockMenu = false }) {
-                                if (isBlocked) {
-                                    val remMin = engine.getBlockRemainingMinutes(channelId)
+                        if (engine.isMasterAccount()) {
+                            val blockedVer by engine.blockedVersion.collectAsState()
+                            val isBlocked = remember(blockedVer, channelId) { engine.isPeerBlocked(channelId) }
+                            var showBlockMenu by remember { mutableStateOf(false) }
+                            Box {
+                                IconButton(onClick = { showBlockMenu = true }) {
+                                    Icon(
+                                        Icons.Default.Block,
+                                        contentDescription = "Block Peer",
+                                        tint = if (isBlocked) Color(0xFFEF4444) else Color(0xFF94A3B8)
+                                    )
+                                }
+                                DropdownMenu(expanded = showBlockMenu, onDismissRequest = { showBlockMenu = false }) {
+                                    if (isBlocked) {
+                                        val remMin = engine.getBlockRemainingMinutes(channelId)
+                                        val remLabel = if (remMin < 0) "Unlimited" else "${remMin}m left"
+                                        DropdownMenuItem(
+                                            text = { Text("🔓 Unblock ($remLabel)") },
+                                            onClick = {
+                                                showBlockMenu = false
+                                                engine.unblockPeer(channelId)
+                                            }
+                                        )
+                                    }
                                     DropdownMenuItem(
-                                        text = { Text("🔓 Unblock (${remMin}m left)") },
+                                        text = { Text("🚫 Block for 1 Hour") },
                                         onClick = {
                                             showBlockMenu = false
-                                            engine.unblockPeer(channelId)
+                                            engine.blockPeer(channelId, 1)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("🚫 Block for 2 Hours") },
+                                        onClick = {
+                                            showBlockMenu = false
+                                            engine.blockPeer(channelId, 2)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("🚫 Block for 1 Day (24h)") },
+                                        onClick = {
+                                            showBlockMenu = false
+                                            engine.blockPeer(channelId, 24)
+                                        }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("🚫 Block Until Unblocked (Unlimited)") },
+                                        onClick = {
+                                            showBlockMenu = false
+                                            engine.blockPeer(channelId, 0)
                                         }
                                     )
                                 }
-                                DropdownMenuItem(
-                                    text = { Text("🚫 Block for 1 Hour") },
-                                    onClick = {
-                                        showBlockMenu = false
-                                        engine.blockPeer(channelId, 1)
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("🚫 Block for 2 Hours") },
-                                    onClick = {
-                                        showBlockMenu = false
-                                        engine.blockPeer(channelId, 2)
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("🚫 Block for 1 Day (24h)") },
-                                    onClick = {
-                                        showBlockMenu = false
-                                        engine.blockPeer(channelId, 24)
-                                    }
-                                )
                             }
                         }
                     }
@@ -1514,6 +1528,8 @@ fun SettingsDialog(engine: LanEngine, current: AppSettings, onDismiss: () -> Uni
     var speakerDefault by remember { mutableStateOf(current.speakerphoneByDefault) }
     var autoScreen by remember { mutableStateOf(current.autoAcceptScreenShare) }
     var autoReconnect by remember { mutableStateOf(current.autoReconnect) }
+    var showBgNotif by remember { mutableStateOf(current.showBackgroundNotification) }
+    val ctx = LocalContext.current
 
     val updState by engine.updateState.collectAsState()
 
@@ -1592,6 +1608,7 @@ fun SettingsDialog(engine: LanEngine, current: AppSettings, onDismiss: () -> Uni
                 SettingToggle("Speakerphone by Default", speakerDefault) { speakerDefault = it }
                 SettingToggle("Auto-Accept Screen Share", autoScreen) { autoScreen = it }
                 SettingToggle("Auto-Reconnect on Network Change", autoReconnect) { autoReconnect = it }
+                SettingToggle("Show Background Listening Notification", showBgNotif) { showBgNotif = it }
                 OutlinedButton(
                     onClick = { engine.restartNetwork() },
                     modifier = Modifier.fillMaxWidth()
@@ -1623,9 +1640,11 @@ fun SettingsDialog(engine: LanEngine, current: AppSettings, onDismiss: () -> Uni
                         speakerphoneByDefault = speakerDefault,
                         autoAcceptScreenShare = autoScreen,
                         autoReconnect = autoReconnect,
+                        showBackgroundNotification = showBgNotif,
                         updateUrl = updateUrl
                     )
                 )
+                if (showBgNotif) AeroLanService.ensureStarted(ctx) else AeroLanService.stopBackgroundService(ctx)
                 onDismiss()
             }) { Text("Save") }
         },
@@ -1742,6 +1761,7 @@ fun AddManualIpDialog(engine: LanEngine, onDismiss: () -> Unit) {
 fun SettingsTabScreen(engine: LanEngine, current: AppSettings) {
     var showFullSettings by remember { mutableStateOf(false) }
     val updState by engine.updateState.collectAsState()
+    val tabContext = LocalContext.current
 
     Column(
         modifier = Modifier
@@ -1763,6 +1783,10 @@ fun SettingsTabScreen(engine: LanEngine, current: AppSettings) {
                 SettingToggle("Speakerphone by Default", current.speakerphoneByDefault) { engine.updateSettings(current.copy(speakerphoneByDefault = it)) }
                 SettingToggle("Auto-Accept Screen Share", current.autoAcceptScreenShare) { engine.updateSettings(current.copy(autoAcceptScreenShare = it)) }
                 SettingToggle("Auto-Accept Incoming Files", current.autoAcceptFiles) { engine.updateSettings(current.copy(autoAcceptFiles = it)) }
+                SettingToggle("Show Background Listening Notification", current.showBackgroundNotification) { enabled ->
+                    engine.updateSettings(current.copy(showBackgroundNotification = enabled))
+                    if (enabled) AeroLanService.ensureStarted(tabContext) else AeroLanService.stopBackgroundService(tabContext)
+                }
             }
         }
 

@@ -73,7 +73,7 @@ class LanEngine(private val context: Context) {
     companion object {
         const val UDP_PORT = 37020
         const val TCP_PORT = 37021
-        const val APP_VERSION = "1.7.1"
+        const val APP_VERSION = "1.7.3"
         private const val VENDOR_PUB_HEX = "e3139d0c93b28649e0c789e7ea79d52e6352ac7b7108b2ecd31a906b1b2ab90b"
         private const val HW_HASH_SALT = "AeroHW2026!Salt:"
         private const val PREFS_NAME = "aero_lan_prefs"
@@ -229,6 +229,7 @@ class LanEngine(private val context: Context) {
             autoAcceptScreenShare = prefs.getBoolean("auto_accept_screen", false),
             autoAcceptFiles = prefs.getBoolean("auto_accept_files", false),
             autoReconnect = prefs.getBoolean("auto_reconnect", true),
+            showBackgroundNotification = prefs.getBoolean("show_bg_notif", false),
             licenseKey = prefs.getString("license_key", "") ?: "",
             licenseTier = prefs.getString("license_tier", "Free / Trial") ?: "Free / Trial",
             isDelegatedLicense = prefs.getBoolean("is_delegated_license", false),
@@ -258,6 +259,7 @@ class LanEngine(private val context: Context) {
             .putBoolean("auto_accept_screen", clean.autoAcceptScreenShare)
             .putBoolean("auto_accept_files", clean.autoAcceptFiles)
             .putBoolean("auto_reconnect", clean.autoReconnect)
+            .putBoolean("show_bg_notif", clean.showBackgroundNotification)
             .putString("license_key", clean.licenseKey)
             .putString("license_tier", clean.licenseTier)
             .putBoolean("is_delegated_license", clean.isDelegatedLicense)
@@ -1014,8 +1016,16 @@ class LanEngine(private val context: Context) {
 
     // ==================== VOICE & VIDEO CALLS ====================
 
+    fun isMasterAccount(): Boolean {
+        val s = _settings.value
+        if (s.licenseKey.isBlank() || s.isDelegatedLicense) return false
+        val t = s.licenseTier.lowercase(Locale.US)
+        return t.contains("business") || t.contains("professional") || t.contains("corporate") || t.contains("team")
+    }
+
     fun blockPeer(ip: String, hours: Int) {
-        val untilMs = System.currentTimeMillis() + hours * 3600_000L
+        if (!isMasterAccount()) return
+        val untilMs = if (hours <= 0) Long.MAX_VALUE else System.currentTimeMillis() + hours * 3600_000L
         blockedPeers[ip] = untilMs
         saveBlockedPeers()
         _blockedVersion.update { it + 1 }
@@ -1029,7 +1039,7 @@ class LanEngine(private val context: Context) {
 
     fun isPeerBlocked(ip: String): Boolean {
         val until = blockedPeers[ip] ?: return false
-        if (System.currentTimeMillis() >= until) {
+        if (until != Long.MAX_VALUE && System.currentTimeMillis() >= until) {
             blockedPeers.remove(ip)
             saveBlockedPeers()
             _blockedVersion.update { it + 1 }
@@ -1040,6 +1050,7 @@ class LanEngine(private val context: Context) {
 
     fun getBlockRemainingMinutes(ip: String): Int {
         val until = blockedPeers[ip] ?: return 0
+        if (until == Long.MAX_VALUE) return -1
         val remMs = until - System.currentTimeMillis()
         if (remMs <= 0) return 0
         return ((remMs + 59_999L) / 60_000L).toInt()
@@ -1049,7 +1060,7 @@ class LanEngine(private val context: Context) {
         val obj = JSONObject()
         val now = System.currentTimeMillis()
         blockedPeers.forEach { (ip, until) ->
-            if (until > now) obj.put(ip, until)
+            if (until == Long.MAX_VALUE || until > now) obj.put(ip, until)
         }
         prefs.edit().putString("blocked_peers_json", obj.toString()).apply()
     }

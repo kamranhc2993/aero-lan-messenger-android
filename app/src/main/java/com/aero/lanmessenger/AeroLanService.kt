@@ -19,6 +19,7 @@ class AeroLanService : Service() {
         const val CHANNEL_CALL = "aero_lan_call"
         const val ACTION_END_CALL = "com.aero.lanmessenger.ACTION_END_CALL"
         const val ACTION_STOP_SCREEN = "com.aero.lanmessenger.ACTION_STOP_SCREEN"
+        const val ACTION_STOP_BG = "com.aero.lanmessenger.ACTION_STOP_BG"
         const val NOTIF_CALL_ID = 1002
         const val NOTIF_SCREEN_ID = 1003
         const val EXTRA_CHANNEL_ID = "extra_channel_id"
@@ -43,6 +44,15 @@ class AeroLanService : Service() {
                 context.startService(intent)
             }
         }
+
+        fun stopBackgroundService(context: Context) {
+            val intent = Intent(context, AeroLanService::class.java).apply { action = ACTION_STOP_BG }
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+                context.stopService(Intent(context, AeroLanService::class.java))
+            }
+        }
     }
 
     override fun onCreate() {
@@ -62,6 +72,16 @@ class AeroLanService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP_BG) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } else {
+                @Suppress("DEPRECATION")
+                stopForeground(true)
+            }
+            stopSelf()
+            return START_NOT_STICKY
+        }
         if (intent?.action == ACTION_END_CALL) {
             getEngine(this).endVoiceCall()
             updateCallNotification(false, "", false)
