@@ -195,6 +195,7 @@ class LanEngine(private val context: Context) {
     private val callMuted = AtomicBoolean(false)
     private val useFrontCam = AtomicBoolean(true)
     private val videoPaused = AtomicBoolean(false)
+    @Volatile private var videoQualityMode: String = "HD"
     private val cameraRestartSignal = AtomicBoolean(false)
 
     // Active Screen Share state
@@ -1153,6 +1154,16 @@ class LanEngine(private val context: Context) {
         }
     }
 
+    fun cycleVideoQuality() {
+        val next = when (videoQualityMode) {
+            "HD" -> "STD"
+            "STD" -> "LOW"
+            else -> "HD"
+        }
+        videoQualityMode = next
+        _voiceCall.update { it.copy(videoQuality = next) }
+    }
+
     fun toggleSpeaker() {
         val next = !_voiceCall.value.speakerOn
         _voiceCall.update { it.copy(speakerOn = next) }
@@ -1179,6 +1190,7 @@ class LanEngine(private val context: Context) {
     @SuppressLint("MissingPermission")
     private fun runVoiceCallSession(sock: Socket, peerIp: String, peerName: String, isVideo: Boolean = false) {
         callRunning.set(true)
+        try { sock.tcpNoDelay = true } catch (_: Exception) {}
         onCallStateChanged?.invoke(true, peerName, isVideo)
         _voiceCall.update {
             it.copy(
@@ -1271,14 +1283,27 @@ class LanEngine(private val context: Context) {
                         android.hardware.camera2.CameraCharacteristics.LENS_FACING_FRONT
                     val camThread = android.os.HandlerThread("AeroCamThread").apply { start() }
                     val camHandler = android.os.Handler(camThread.looper)
-                    val reader = android.media.ImageReader.newInstance(640, 480, android.graphics.ImageFormat.JPEG, 2)
+                    val jpegSizes = chars.get(android.hardware.camera2.CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                        ?.getOutputSizes(android.graphics.ImageFormat.JPEG)
+                    val chosenSize = jpegSizes
+                        ?.filter { it.width <= 1280 && it.height <= 720 }
+                        ?.maxByOrNull { it.width * it.height }
+                    val capW = chosenSize?.width ?: 640
+                    val capH = chosenSize?.height ?: 480
+                    val reader = android.media.ImageReader.newInstance(capW, capH, android.graphics.ImageFormat.JPEG, 2)
                     val videoSending = AtomicBoolean(false)
                     var lastSent = 0L
                     reader.setOnImageAvailableListener({ r ->
                         val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
                         try {
+                            val qMode = videoQualityMode
+                            val (targetMaxSide, targetJpegQ, minIntervalMs) = when (qMode) {
+                                "LOW" -> Triple(360f, 60, 83L)
+                                "STD" -> Triple(480f, 72, 66L)
+                                else -> Triple(720f, 78, 50L)
+                            }
                             val now = System.currentTimeMillis()
-                            if (!videoPaused.get() && now - lastSent >= 100 && callRunning.get() && !sock.isClosed && videoSending.compareAndSet(false, true)) {
+                            if (!videoPaused.get() && now - lastSent >= minIntervalMs && callRunning.get() && !sock.isClosed && videoSending.compareAndSet(false, true)) {
                                 lastSent = now
                                 val buffer = img.planes[0].buffer
                                 val rawBytes = ByteArray(buffer.remaining())
@@ -1307,7 +1332,7 @@ class LanEngine(private val context: Context) {
                                             } else {
                                                 srcBmp
                                             }
-                                            val maxSide = 320f
+                                            val maxSide = targetMaxSide
                                             val scale = minOf(1f, maxSide / maxOf(oriented.width, oriented.height).toFloat())
                                             val tw = (oriented.width * scale).toInt().coerceAtLeast(1)
                                             val th = (oriented.height * scale).toInt().coerceAtLeast(1)
@@ -1324,7 +1349,7 @@ class LanEngine(private val context: Context) {
                                                 previewBmp.recycle()
                                             }
                                             val baos = ByteArrayOutputStream()
-                                            scaled.compress(Bitmap.CompressFormat.JPEG, 55, baos)
+                                            scaled.compress(Bitmap.CompressFormat.JPEG, targetJpegQ, baos)
                                             if (scaled !== oriented) scaled.recycle()
                                             if (oriented !== srcBmp) oriented.recycle()
                                             srcBmp.recycle()

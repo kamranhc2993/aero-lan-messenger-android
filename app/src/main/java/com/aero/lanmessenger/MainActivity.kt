@@ -1330,11 +1330,36 @@ fun VoiceCallOverlay(engine: LanEngine, state: VoiceCallState) {
                         .padding(horizontal = 16.dp, vertical = 28.dp)
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         if (state.isVideo) {
+                            TextButton(
+                                onClick = { engine.cycleVideoQuality() },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                modifier = Modifier
+                                    .height(36.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(
+                                        when (state.videoQuality) {
+                                            "HD" -> Color(0xFF0284C7)
+                                            "STD" -> Color(0xFF475569)
+                                            else -> Color(0xFF334155)
+                                        }
+                                    )
+                            ) {
+                                Text(
+                                    text = when (state.videoQuality) {
+                                        "HD" -> "HD"
+                                        "STD" -> "480p"
+                                        else -> "360p"
+                                    },
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                             IconButton(
                                 onClick = { engine.switchCamera() },
                                 modifier = Modifier

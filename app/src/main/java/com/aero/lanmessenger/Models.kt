@@ -72,6 +72,7 @@ data class VoiceCallState(
     val speakerOn: Boolean = true,
     val useFrontCamera: Boolean = true,
     val videoPaused: Boolean = false,
+    val videoQuality: String = "HD", // "LOW" (360p), "STD" (480p), "HD" (720p)
     val remoteVideoFrame: Bitmap? = null,
     val localVideoFrame: Bitmap? = null
 )
