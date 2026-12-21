@@ -1522,7 +1522,10 @@ class LanEngine(private val context: Context) {
             // Brief pause so foreground service with mediaProjection type is active before getMediaProjection
             Thread.sleep(150)
             val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            val mp = mpm.getMediaProjection(resultCode, data)
+            val mp = mpm.getMediaProjection(resultCode, data) ?: run {
+                endScreenShare()
+                return
+            }
             mediaProjection = mp
             val dm = context.resources.displayMetrics
             val maxDim = 720

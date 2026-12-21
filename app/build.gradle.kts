@@ -7,12 +7,13 @@ plugins {
 
 android {
     namespace = "com.aero.lanmessenger"
-    compileSdk = 34
+    compileSdk = 36
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
         applicationId = "com.aero.lanmessenger"
         minSdk = 26
-        targetSdk = 34
+        targetSdk = 36
         versionCode = 4
         versionName = "1.7.3"
     }
