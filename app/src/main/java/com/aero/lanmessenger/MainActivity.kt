@@ -175,6 +175,7 @@ fun AeroMessengerApp(engine: LanEngine, externalChannel: MutableState<Pair<Strin
     val voiceCall by engine.voiceCall.collectAsState()
     val screenShare by engine.screenShare.collectAsState()
     val incomingFile by engine.incomingFileOffer.collectAsState()
+    val incomingGroupInvite by engine.incomingGroupInvite.collectAsState()
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { treeUri ->
@@ -221,6 +222,25 @@ fun AeroMessengerApp(engine: LanEngine, externalChannel: MutableState<Pair<Strin
 
         if (screenShare.active) {
             ScreenShareOverlay(engine = engine, state = screenShare)
+        }
+
+        if (incomingGroupInvite.active) {
+            AlertDialog(
+                onDismissRequest = { engine.declineGroupInvite() },
+                title = { Text("👥 Group Invitation") },
+                text = {
+                    Text(
+                        "${incomingGroupInvite.creator} invited you to join group \"${incomingGroupInvite.groupName}\".\n\nAccept invitation?",
+                        fontSize = 14.sp
+                    )
+                },
+                confirmButton = {
+                    Button(onClick = { engine.acceptGroupInvite() }) { Text("Accept") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { engine.declineGroupInvite() }) { Text("Decline") }
+                }
+            )
         }
 
         if (incomingFile.active) {
@@ -837,6 +857,16 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
                                     diagDialogText = engine.runConnectionDiagnostics()
                                 }
                             )
+                            if (channelId.startsWith("group_")) {
+                                DropdownMenuItem(
+                                    text = { Text("🚪 Exit Group", color = Color(0xFFEF4444)) },
+                                    onClick = {
+                                        showChatMore = false
+                                        engine.exitGroup(channelId)
+                                        onBack()
+                                    }
+                                )
+                            }
                         }
                     }
                 },
@@ -917,6 +947,7 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
                 }
             }
 
+            var selectedMsgForMenu by remember { mutableStateOf<ChatMessage?>(null) }
             LazyColumn(
                 state = listState,
                 modifier = Modifier
@@ -941,10 +972,12 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))
                                 .background(if (m.isMe) Color(0xFF0369A1) else MaterialTheme.colorScheme.surface)
-                                .clickable(enabled = m.filePath != null) {
-                                    m.filePath?.let { path ->
-                                        if (m.msgType == "voice") engine.playVoiceNote(path)
-                                        else engine.openReceivedFile(path)
+                                .clickable {
+                                    if (m.filePath != null) {
+                                        if (m.msgType == "voice") engine.playVoiceNote(m.filePath)
+                                        else engine.openReceivedFile(m.filePath)
+                                    } else {
+                                        selectedMsgForMenu = m
                                     }
                                 }
                                 .padding(horizontal = 12.dp, vertical = 8.dp)
@@ -959,6 +992,45 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
                         }
                     }
                 }
+            }
+            selectedMsgForMenu?.let { m ->
+                val clipboard = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                AlertDialog(
+                    onDismissRequest = { selectedMsgForMenu = null },
+                    title = { Text("Message Options") },
+                    text = {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(m.content.take(120), fontSize = 12.sp, color = Color(0xFF94A3B8))
+                            Button(
+                                onClick = {
+                                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("message", m.content))
+                                    selectedMsgForMenu = null
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("📋 Copy Message") }
+                            OutlinedButton(
+                                onClick = {
+                                    engine.deleteMessageForMe(channelId, m.id)
+                                    selectedMsgForMenu = null
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("🗑️ Delete for Me") }
+                            if (m.isMe && !m.isRead && m.msgType == "text") {
+                                Button(
+                                    onClick = {
+                                        engine.deleteMessageForEveryone(channelId, m.id)
+                                        selectedMsgForMenu = null
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) { Text("🚫 Delete for Everyone (Unread)") }
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { selectedMsgForMenu = null }) { Text("Close") }
+                    }
+                )
             }
 
             if (showEmojis) {

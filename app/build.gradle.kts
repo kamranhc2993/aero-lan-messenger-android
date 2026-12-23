@@ -14,8 +14,8 @@ android {
         applicationId = "com.aero.lanmessenger"
         minSdk = 26
         targetSdk = 36
-        versionCode = 4
-        versionName = "1.7.3"
+        versionCode = 5
+        versionName = "1.7.4"
     }
 
     signingConfigs {

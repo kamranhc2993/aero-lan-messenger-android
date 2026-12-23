@@ -73,7 +73,7 @@ class LanEngine(private val context: Context) {
     companion object {
         const val UDP_PORT = 37020
         const val TCP_PORT = 37021
-        const val APP_VERSION = "1.7.3"
+        const val APP_VERSION = "1.7.4"
         private const val VENDOR_PUB_HEX = "e3139d0c93b28649e0c789e7ea79d52e6352ac7b7108b2ecd31a906b1b2ab90b"
         private const val HW_HASH_SALT = "AeroHW2026!Salt:"
         private const val PREFS_NAME = "aero_lan_prefs"
@@ -165,6 +165,9 @@ class LanEngine(private val context: Context) {
 
     private val _groups = MutableStateFlow<List<GroupChannel>>(emptyList())
     val groups: StateFlow<List<GroupChannel>> = _groups.asStateFlow()
+
+    private val _incomingGroupInvite = MutableStateFlow(GroupInviteState())
+    val incomingGroupInvite: StateFlow<GroupInviteState> = _incomingGroupInvite.asStateFlow()
 
     private val _messages = MutableStateFlow<Map<String, List<ChatMessage>>>(loadChatHistory())
     val messages: StateFlow<Map<String, List<ChatMessage>>> = _messages.asStateFlow()
@@ -658,6 +661,86 @@ class LanEngine(private val context: Context) {
     }
 
     // ==================== GROUPS & MESSAGING ====================
+
+    fun acceptGroupInvite() {
+        val inv = _incomingGroupInvite.value
+        _incomingGroupInvite.value = GroupInviteState()
+        if (!inv.active || inv.groupId.isBlank()) return
+        groupMap[inv.groupId] = GroupChannel(inv.groupId, inv.groupName, inv.members)
+        saveGroups()
+        emitGroups()
+        appendMessage(
+            inv.groupId,
+            ChatMessage(
+                channelId = inv.groupId,
+                sender = "System",
+                content = "You joined group ${inv.groupName} (invited by ${inv.creator}).",
+                isMe = false,
+                msgType = "text"
+            )
+        )
+    }
+
+    fun declineGroupInvite() {
+        val inv = _incomingGroupInvite.value
+        _incomingGroupInvite.value = GroupInviteState()
+        if (!inv.active || inv.groupId.isBlank()) return
+        sendGroupLeave(inv.groupId, inv.members)
+    }
+
+    fun exitGroup(groupId: String) {
+        val grp = groupMap.remove(groupId) ?: return
+        saveGroups()
+        emitGroups()
+        sendGroupLeave(groupId, grp.members)
+    }
+
+    private fun sendGroupLeave(groupId: String, memberIps: List<String>) {
+        scope.launch {
+            val enc = crypto.encryptJson(JSONObject().apply {
+                put("type", "GROUP_LEAVE")
+                put("group_id", groupId)
+                put("sender", username)
+                put("timestamp", System.currentTimeMillis() / 1000.0)
+            })
+            for (ip in memberIps) {
+                if (ip != _localIp.value) sendTcpFrameWithRetry(ip, enc)
+            }
+        }
+    }
+
+    fun deleteMessageForMe(channelId: String, msgId: String) {
+        _messages.update { current ->
+            val list = current[channelId] ?: return@update current
+            val filtered = list.filterNot { it.id == msgId }
+            current.toMutableMap().apply { put(channelId, filtered) }
+        }
+        saveChatHistory()
+    }
+
+    fun deleteMessageForEveryone(channelId: String, msgId: String): Boolean {
+        val target = _messages.value[channelId]?.firstOrNull { it.id == msgId } ?: return false
+        if (!target.isMe || target.isRead) return false
+        deleteMessageForMe(channelId, msgId)
+        scope.launch {
+            val enc = crypto.encryptJson(JSONObject().apply {
+                put("type", "DELETE_MSG")
+                put("channel_id", channelId)
+                put("msg_id", msgId)
+                put("sender", username)
+                put("timestamp", System.currentTimeMillis() / 1000.0)
+            })
+            val targets = when {
+                channelId == "all" -> peerMap.keys.toList()
+                channelId.startsWith("group_") -> groupMap[channelId]?.members ?: emptyList()
+                else -> listOf(channelId)
+            }
+            for (ip in targets) {
+                if (ip != _localIp.value) sendTcpFrameWithRetry(ip, enc)
+            }
+        }
+        return true
+    }
 
     fun createGroup(name: String, memberIps: List<String>) {
         val cleanName = name.trim().ifEmpty { "Team Group" }
@@ -2150,12 +2233,38 @@ class LanEngine(private val context: Context) {
                 "GROUP_CREATE" -> {
                     val gid = msg.optString("group_id")
                     val gname = msg.optString("group_name", "Team Group")
+                    val creator = msg.optString("sender", "Colleague")
                     val mArr = msg.optJSONArray("members") ?: JSONArray()
                     val members = (0 until mArr.length()).map { mArr.getString(it) }
-                    if (gid.isNotBlank()) {
-                        groupMap[gid] = GroupChannel(gid, gname, members)
+                    if (gid.isNotBlank() && !groupMap.containsKey(gid)) {
+                        _incomingGroupInvite.value = GroupInviteState(
+                            active = true,
+                            groupId = gid,
+                            groupName = gname,
+                            creator = creator,
+                            members = members
+                        )
+                    }
+                    writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACK")))
+                }
+                "GROUP_LEAVE" -> {
+                    val gid = msg.optString("group_id")
+                    val leaver = msg.optString("sender", "Colleague")
+                    val grp = groupMap[gid]
+                    if (gid.isNotBlank() && grp != null) {
+                        groupMap[gid] = grp.copy(members = grp.members.filterNot { it == senderIp })
                         saveGroups()
                         emitGroups()
+                        appendMessage(gid, ChatMessage(channelId = gid, sender = "System", content = "🚪 $leaver left or declined the group.", isMe = false))
+                    }
+                    writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACK")))
+                }
+                "DELETE_MSG" -> {
+                    val rawCh = msg.optString("channel_id")
+                    val ch = if (rawCh.startsWith("group_") || rawCh == "all") rawCh else senderIp
+                    val mid = msg.optString("msg_id")
+                    if (mid.isNotBlank()) {
+                        deleteMessageForMe(ch, mid)
                     }
                     writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACK")))
                 }

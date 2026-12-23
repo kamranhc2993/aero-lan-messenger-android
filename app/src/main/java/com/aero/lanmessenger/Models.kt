@@ -29,7 +29,8 @@ data class ChatMessage(
     val isBroadcast: Boolean = false,
     val msgType: String = "text", // "text", "file", "voice"
     val filePath: String? = null,
-    val fileSizeBytes: Long = 0L
+    val fileSizeBytes: Long = 0L,
+    val isRead: Boolean = false
 )
 
 data class AppSettings(
@@ -94,6 +95,14 @@ data class IncomingFileOfferState(
     val senderName: String = "",
     val filename: String = "",
     val filesize: Long = 0L
+)
+
+data class GroupInviteState(
+    val active: Boolean = false,
+    val groupId: String = "",
+    val groupName: String = "",
+    val creator: String = "",
+    val members: List<String> = emptyList()
 )
 
 data class FileTransferState(
