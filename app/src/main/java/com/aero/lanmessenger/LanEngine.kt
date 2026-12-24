@@ -74,7 +74,7 @@ class LanEngine(private val context: Context) {
         const val UDP_PORT = 37020
         const val TCP_PORT = 37021
         const val APP_VERSION = "1.7.4"
-        private const val VENDOR_PUB_HEX = "e3139d0c93b28649e0c789e7ea79d52e6352ac7b7108b2ecd31a906b1b2ab90b"
+        private const val VENDOR_PUB_HEX = "da967dadc2144c38d840d11653ca9f88973511a8e07abff1a4ebadc07d636e8f"
         private const val HW_HASH_SALT = "AeroHW2026!Salt:"
         private const val PREFS_NAME = "aero_lan_prefs"
         private const val HISTORY_KEY = "chat_history_json"
@@ -310,10 +310,19 @@ class LanEngine(private val context: Context) {
         return ids
     }
 
-    fun isLicensed(): Boolean = verifyEd25519License(
-        _settings.value.licenseKey,
-        enforceHardware = !_settings.value.isDelegatedLicense
-    ).first
+    fun isLicensed(): Boolean {
+        val s = _settings.value
+        if (s.isDelegatedLicense) {
+            val lastSeen = prefs.getLong("delegated_last_seen_ms", 0L)
+            if (lastSeen > 0L && System.currentTimeMillis() - lastSeen > 30L * 86_400_000L) {
+                return false
+            }
+        }
+        return verifyEd25519License(
+            s.licenseKey,
+            enforceHardware = !s.isDelegatedLicense
+        ).first
+    }
 
     private fun verifyEd25519License(rawKey: String, enforceHardware: Boolean = true): Triple<Boolean, String, String> {
         val keyStr = rawKey.trim()
@@ -361,6 +370,14 @@ class LanEngine(private val context: Context) {
             val isLifetime = json.optBoolean("lifetime", false)
             val expiresRaw = json.optString("expires_at", "").ifBlank { json.optString("expires", "") }.trim()
             if (!isLifetime && expiresRaw.isNotEmpty() && !expiresRaw.equals("lifetime", ignoreCase = true) && !expiresRaw.equals("never", ignoreCase = true)) {
+                val nowMs = System.currentTimeMillis()
+                val maxSeenMs = prefs.getLong("license_clock_hwm_ms", 0L)
+                if (maxSeenMs > 0L && nowMs + 3_600_000L < maxSeenMs) {
+                    return Triple(false, "Free / Trial", "System clock rollback detected. Restore accurate date/time to validate your license.")
+                }
+                if (nowMs > maxSeenMs) {
+                    prefs.edit().putLong("license_clock_hwm_ms", nowMs).apply()
+                }
                 val datePart = expiresRaw.substringBefore("T")
                 val expDate = SimpleDateFormat("yyyy-MM-dd", Locale.US).parse(datePart)
                 if (expDate != null && Date().after(Date(expDate.time + 86_400_000L))) {
@@ -401,6 +418,7 @@ class LanEngine(private val context: Context) {
         }
         val (ok, tier, _) = verifyEd25519License(cleanTok, enforceHardware = false)
         if (!ok) return
+        prefs.edit().putLong("delegated_last_seen_ms", System.currentTimeMillis()).apply()
         if (currentKey == cleanTok && _settings.value.isDelegatedLicense) return
         updateSettings(_settings.value.copy(
             licenseKey = cleanTok,
@@ -1103,8 +1121,10 @@ class LanEngine(private val context: Context) {
     fun isMasterAccount(): Boolean {
         val s = _settings.value
         if (s.licenseKey.isBlank() || s.isDelegatedLicense) return false
-        val t = s.licenseTier.lowercase(Locale.US)
-        return t.contains("business") || t.contains("professional") || t.contains("corporate") || t.contains("team")
+        val (ok, verifiedTier, _) = verifyEd25519License(s.licenseKey, enforceHardware = true)
+        if (!ok) return false
+        val t = verifiedTier.lowercase(Locale.US)
+        return t == "corporate" || t == "professional" || t == "business"
     }
 
     fun blockPeer(ip: String, hours: Int) {

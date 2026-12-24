@@ -1,2 +1,11 @@
-# Keep Aero LAN Messenger classes intact
--keep class com.aero.lanmessenger.** { *; }
+# Keep Android entrypoints & required libraries; obfuscate internal logic with R8
+-keep class com.aero.lanmessenger.MainActivity { *; }
+-keep class com.aero.lanmessenger.AeroLanService { *; }
+-keep class net.i2p.crypto.eddsa.** { *; }
+-keep class com.journeyapps.barcodescanner.** { *; }
+-keep class com.google.zxing.** { *; }
+-dontwarn org.conscrypt.**
+-dontwarn org.bouncycastle.**
+-dontwarn org.openjsse.**
+-dontwarn sun.security.x509.X509Key
+-keepattributes Signature, *Annotation*, InnerClasses, EnclosingMethod
