@@ -410,6 +410,57 @@ fun RosterScreen(engine: LanEngine, onOpenChat: (String, String) -> Unit, showOn
                             )
                         }
                     }
+                    var showGlobalSearch by remember { mutableStateOf(false) }
+                    var globalQuery by remember { mutableStateOf("") }
+                    IconButton(onClick = { showGlobalSearch = true }) {
+                        Icon(Icons.Default.Search, contentDescription = "Global Search")
+                    }
+                    if (showGlobalSearch) {
+                        val allMsgsMap by engine.messages.collectAsState()
+                        val matches = remember(globalQuery, allMsgsMap) {
+                            val q = globalQuery.trim().lowercase()
+                            if (q.isEmpty()) emptyList()
+                            else allMsgsMap.entries.flatMap { (ch, list) ->
+                                list.filter { it.content.lowercase().contains(q) || it.sender.lowercase().contains(q) }
+                                    .map { ch to it }
+                            }.take(60)
+                        }
+                        AlertDialog(
+                            onDismissRequest = { showGlobalSearch = false },
+                            title = { Text("Global Search") },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedTextField(
+                                        value = globalQuery,
+                                        onValueChange = { globalQuery = it },
+                                        placeholder = { Text("Search all chats & files...") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    LazyColumn(modifier = Modifier.heightIn(max = 260.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        items(matches) { (ch, msg) ->
+                                            val chLabel = if (ch == "all") "All Stations" else groups.firstOrNull { it.id == ch }?.name ?: peers.firstOrNull { it.ip == ch }?.user ?: ch
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(Color(0xFF0F172A))
+                                                    .clickable {
+                                                        showGlobalSearch = false
+                                                        onOpenChat(ch, chLabel)
+                                                    }
+                                                    .padding(8.dp)
+                                            ) {
+                                                Text("[$chLabel] ${msg.sender}", fontSize = 11.sp, color = Color(0xFF38BDF8), fontWeight = FontWeight.Bold)
+                                                Text(msg.content.take(90), fontSize = 12.sp, color = Color.White, maxLines = 2)
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                            confirmButton = { TextButton(onClick = { showGlobalSearch = false }) { Text("Close") } }
+                        )
+                    }
                     IconButton(onClick = { showCreateGroup = true }) {
                         Icon(Icons.Default.GroupAdd, contentDescription = "Create Group")
                     }
@@ -948,6 +999,34 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
             }
 
             var selectedMsgForMenu by remember { mutableStateOf<ChatMessage?>(null) }
+            var editingMsg by remember { mutableStateOf<ChatMessage?>(null) }
+            var editDraft by remember { mutableStateOf("") }
+            var replyingTo by remember { mutableStateOf<ChatMessage?>(null) }
+            val chatGroups by engine.groups.collectAsState()
+            val activeGrp = if (channelId.startsWith("group_")) chatGroups.firstOrNull { it.id == channelId } else null
+            if (activeGrp != null && !activeGrp.pinnedText.isNullOrBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF172033))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "📌 Pinned by ${activeGrp.pinnedSender ?: "Admin"}: ${activeGrp.pinnedText}",
+                        fontSize = 12.sp,
+                        color = Color(0xFFFDE68A),
+                        modifier = Modifier.weight(1f),
+                        maxLines = 2
+                    )
+                    if (engine.isGroupCreator(channelId)) {
+                        TextButton(
+                            onClick = { engine.sendPinMessage(channelId, "", "") },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                        ) { Text("✕", color = Color(0xFF94A3B8), fontSize = 12.sp) }
+                    }
+                }
+            }
             LazyColumn(
                 state = listState,
                 modifier = Modifier
@@ -982,13 +1061,56 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
                                 }
                                 .padding(horizontal = 12.dp, vertical = 8.dp)
                         ) {
-                            Text(
-                                text = if (m.filePath != null && m.msgType == "file") "${m.content} (Tap to open)"
-                                else if (m.filePath != null && m.msgType == "voice") "${m.content} (Tap to play)"
-                                else m.content,
-                                fontSize = 14.sp,
-                                color = if (m.isMe) Color.White else MaterialTheme.colorScheme.onSurface
-                            )
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                if (!m.replyToText.isNullOrBlank()) {
+                                    Text(
+                                        text = "↩ ${m.replyToSender ?: "Message"}: ${m.replyToText.take(80)}",
+                                        fontSize = 11.sp,
+                                        color = if (m.isMe) Color(0xFFBAE6FD) else Color(0xFF94A3B8)
+                                    )
+                                }
+                                Text(
+                                    text = (if (m.filePath != null && m.msgType == "file") "${m.content} (Tap to open)"
+                                    else if (m.filePath != null && m.msgType == "voice") "${m.content} (Tap to play)"
+                                    else m.content) + (if (m.isEdited) " (edited)" else ""),
+                                    fontSize = 14.sp,
+                                    color = if (m.isMe) Color.White else MaterialTheme.colorScheme.onSurface
+                                )
+                                if (m.isPriority) {
+                                    if (!m.isMe && !m.selfConfirmed) {
+                                        TextButton(
+                                            onClick = { engine.sendBroadcastAck(m.id) },
+                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+                                        ) { Text("✅ Confirm Read", color = Color(0xFF34D399), fontSize = 12.sp, fontWeight = FontWeight.Bold) }
+                                    } else if (m.selfConfirmed) {
+                                        Text("✅ You confirmed reading this alert", color = Color(0xFF34D399), fontSize = 11.sp)
+                                    }
+                                    if (m.confirmedBy.isNotEmpty()) {
+                                        Text("Confirmed by (${m.confirmedBy.size}): ${m.confirmedBy.take(8).joinToString(", ")}", color = Color(0xFF94A3B8), fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
+                        if (m.reactions.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.padding(top = 2.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                m.reactions.forEach { (emo, users) ->
+                                    if (users.isNotEmpty()) {
+                                        Text(
+                                            text = "$emo ${users.size}",
+                                            fontSize = 11.sp,
+                                            color = Color(0xFF38BDF8),
+                                            modifier = Modifier
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .background(MaterialTheme.colorScheme.surface)
+                                                .clickable { engine.sendReaction(channelId, m.id, emo) }
+                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1001,6 +1123,50 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
                     text = {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text(m.content.take(120), fontSize = 12.sp, color = Color(0xFF94A3B8))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceEvenly
+                            ) {
+                                listOf("👍", "✅", "❤️", "😂").forEach { emo ->
+                                    Text(
+                                        text = emo,
+                                        fontSize = 24.sp,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable {
+                                                engine.sendReaction(channelId, m.id, emo)
+                                                selectedMsgForMenu = null
+                                            }
+                                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                            Button(
+                                onClick = {
+                                    replyingTo = m
+                                    selectedMsgForMenu = null
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("↩ Reply to Message") }
+                            if (m.isMe && m.msgType == "text" && (System.currentTimeMillis() - m.timestampMs <= 120_000L)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        editingMsg = m
+                                        editDraft = m.content
+                                        selectedMsgForMenu = null
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) { Text("✏️ Edit Message (2-min window)") }
+                            }
+                            if (channelId.startsWith("group_") && m.msgType == "text" && engine.isGroupCreator(channelId)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        engine.sendPinMessage(channelId, m.id, m.content)
+                                        selectedMsgForMenu = null
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) { Text("📌 Pin Message (Creator Only)") }
+                            }
                             Button(
                                 onClick = {
                                     clipboard.setPrimaryClip(android.content.ClipData.newPlainText("message", m.content))
@@ -1033,6 +1199,30 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
                 )
             }
 
+            editingMsg?.let { em ->
+                AlertDialog(
+                    onDismissRequest = { editingMsg = null },
+                    title = { Text("Edit Message") },
+                    text = {
+                        OutlinedTextField(
+                            value = editDraft,
+                            onValueChange = { editDraft = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            maxLines = 4
+                        )
+                    },
+                    confirmButton = {
+                        Button(onClick = {
+                            engine.sendEditMessage(channelId, em.id, editDraft)
+                            editingMsg = null
+                        }) { Text("Save") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = { editingMsg = null }) { Text("Cancel") }
+                    }
+                )
+            }
+
             if (showEmojis) {
                 val quickEmojis = listOf("👍", "👌", "🎉", "😂", "❤️", "🙏", "🔥", "✅", "👏", "😊", "🚀", "☕")
                 LazyRow(
@@ -1051,6 +1241,28 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
                                 .padding(4.dp)
                         )
                     }
+                }
+            }
+
+            replyingTo?.let { rep ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surface)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "↩ Replying to ${if (rep.isMe) "Me" else rep.sender}: ${rep.content.take(60)}",
+                        fontSize = 12.sp,
+                        color = Color(0xFF38BDF8),
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1
+                    )
+                    TextButton(
+                        onClick = { replyingTo = null },
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                    ) { Text("✕", fontSize = 13.sp, color = Color(0xFF94A3B8)) }
                 }
             }
 
@@ -1100,8 +1312,9 @@ fun ChatScreen(engine: LanEngine, channelId: String, title: String, onBack: () -
                 Spacer(Modifier.width(4.dp))
                 IconButton(
                     onClick = {
-                        engine.sendChatMessage(channelId, draft)
+                        engine.sendChatMessage(channelId, draft, replyTo = replyingTo)
                         draft = ""
+                        replyingTo = null
                     }
                 ) {
                     Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = Color(0xFF38BDF8))
@@ -1877,6 +2090,7 @@ fun SettingsTabScreen(engine: LanEngine, current: AppSettings) {
                 Text("General & Appearance", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = Color(0xFF38BDF8))
                 SettingToggle("Dark Theme", current.darkTheme) { engine.updateSettings(current.copy(darkTheme = it)) }
                 SettingToggle("Sound Alerts", current.soundAlerts) { engine.updateSettings(current.copy(soundAlerts = it)) }
+                SettingToggle("Do Not Disturb (No Popups/Sounds)", current.dndEnabled) { engine.updateSettings(current.copy(dndEnabled = it)) }
                 SettingToggle("Speakerphone by Default", current.speakerphoneByDefault) { engine.updateSettings(current.copy(speakerphoneByDefault = it)) }
                 SettingToggle("Auto-Accept Screen Share", current.autoAcceptScreenShare) { engine.updateSettings(current.copy(autoAcceptScreenShare = it)) }
                 SettingToggle("Auto-Accept Incoming Files", current.autoAcceptFiles) { engine.updateSettings(current.copy(autoAcceptFiles = it)) }
@@ -1894,6 +2108,28 @@ fun SettingsTabScreen(engine: LanEngine, current: AppSettings) {
             Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Network & Security", fontWeight = FontWeight.Bold, fontSize = 14.sp, color = Color(0xFF38BDF8))
                 SettingToggle("Auto-Reconnect on Network Change", current.autoReconnect) { engine.updateSettings(current.copy(autoReconnect = it)) }
+                var vlanDraft by remember { mutableStateOf(current.extraSubnets) }
+                var lanDiagText by remember { mutableStateOf("") }
+                OutlinedTextField(
+                    value = vlanDraft,
+                    onValueChange = { vlanDraft = it },
+                    label = { Text("VLAN / Extra Subnets (comma-separated)", fontSize = 12.sp) },
+                    placeholder = { Text("192.168.2.255, 10.0.1.255", fontSize = 12.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(onClick = {
+                        engine.updateSettings(current.copy(extraSubnets = vlanDraft))
+                        lanDiagText = "Saved subnets & sent discovery."
+                    }, modifier = Modifier.weight(1f)) { Text("Save Subnets", fontSize = 12.sp) }
+                    OutlinedButton(onClick = {
+                        lanDiagText = engine.testLanHealth()
+                    }, modifier = Modifier.weight(1f)) { Text("Test Connection", fontSize = 12.sp) }
+                }
+                if (lanDiagText.isNotBlank()) {
+                    Text(lanDiagText, fontSize = 11.sp, color = Color(0xFF94A3B8))
+                }
                 OutlinedButton(onClick = { engine.restartNetwork() }, modifier = Modifier.fillMaxWidth()) {
                     Text("Reconnect Network Sockets")
                 }

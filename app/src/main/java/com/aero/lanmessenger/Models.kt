@@ -16,7 +16,12 @@ data class PeerStation(
 data class GroupChannel(
     val id: String,
     val name: String,
-    val members: List<String>
+    val members: List<String>,
+    val creatorIp: String = "",
+    val creatorName: String = "",
+    val pinnedMsgId: String? = null,
+    val pinnedText: String? = null,
+    val pinnedSender: String? = null
 )
 
 data class ChatMessage(
@@ -30,7 +35,14 @@ data class ChatMessage(
     val msgType: String = "text", // "text", "file", "voice"
     val filePath: String? = null,
     val fileSizeBytes: Long = 0L,
-    val isRead: Boolean = false
+    val isRead: Boolean = false,
+    val replyToSender: String? = null,
+    val replyToText: String? = null,
+    val reactions: Map<String, List<String>> = emptyMap(),
+    val isEdited: Boolean = false,
+    val isPriority: Boolean = false,
+    val confirmedBy: List<String> = emptyList(),
+    val selfConfirmed: Boolean = false
 )
 
 data class AppSettings(
@@ -45,6 +57,8 @@ data class AppSettings(
     val autoAcceptFiles: Boolean = false,
     val autoReconnect: Boolean = true,
     val showBackgroundNotification: Boolean = false,
+    val dndEnabled: Boolean = false,
+    val extraSubnets: String = "",
     val licenseKey: String = "",
     val licenseTier: String = "Free / Trial",
     val isDelegatedLicense: Boolean = false,

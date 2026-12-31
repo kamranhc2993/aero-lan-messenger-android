@@ -73,7 +73,7 @@ class LanEngine(private val context: Context) {
     companion object {
         const val UDP_PORT = 37020
         const val TCP_PORT = 37021
-        const val APP_VERSION = "1.7.4"
+        const val APP_VERSION = "1.7.5"
         private const val VENDOR_PUB_HEX = "da967dadc2144c38d840d11653ca9f88973511a8e07abff1a4ebadc07d636e8f"
         private const val HW_HASH_SALT = "AeroHW2026!Salt:"
         private const val PREFS_NAME = "aero_lan_prefs"
@@ -234,6 +234,8 @@ class LanEngine(private val context: Context) {
             autoAcceptFiles = prefs.getBoolean("auto_accept_files", false),
             autoReconnect = prefs.getBoolean("auto_reconnect", true),
             showBackgroundNotification = prefs.getBoolean("show_bg_notif", false),
+            dndEnabled = prefs.getBoolean("dnd_enabled", false),
+            extraSubnets = prefs.getString("extra_subnets", "") ?: "",
             licenseKey = prefs.getString("license_key", "") ?: "",
             licenseTier = prefs.getString("license_tier", "Free / Trial") ?: "Free / Trial",
             isDelegatedLicense = prefs.getBoolean("is_delegated_license", false),
@@ -264,6 +266,8 @@ class LanEngine(private val context: Context) {
             .putBoolean("auto_accept_files", clean.autoAcceptFiles)
             .putBoolean("auto_reconnect", clean.autoReconnect)
             .putBoolean("show_bg_notif", clean.showBackgroundNotification)
+            .putBoolean("dnd_enabled", clean.dndEnabled)
+            .putString("extra_subnets", clean.extraSubnets.trim())
             .putString("license_key", clean.licenseKey)
             .putString("license_tier", clean.licenseTier)
             .putBoolean("is_delegated_license", clean.isDelegatedLicense)
@@ -760,11 +764,154 @@ class LanEngine(private val context: Context) {
         return true
     }
 
+    fun isGroupCreator(groupId: String): Boolean {
+        val g = groupMap[groupId] ?: return false
+        return if (g.creatorIp.isNotBlank()) g.creatorIp == _localIp.value
+        else g.creatorName.isNotBlank() && g.creatorName == username
+    }
+
+    fun sendEditMessage(channelId: String, msgId: String, newContent: String): Boolean {
+        val clean = newContent.trim()
+        if (clean.isEmpty()) return false
+        val target = _messages.value[channelId]?.firstOrNull { it.id == msgId } ?: return false
+        if (!target.isMe || target.msgType != "text") return false
+        if (System.currentTimeMillis() - target.timestampMs > 120_000L) return false
+        applyEditMessage(channelId, msgId, clean)
+        scope.launch {
+            val enc = crypto.encryptJson(JSONObject().apply {
+                put("type", "EDIT_MSG")
+                put("channel_id", channelId)
+                put("msg_id", msgId)
+                put("content", clean)
+                put("sender", username)
+                put("timestamp", System.currentTimeMillis() / 1000.0)
+            })
+            val targets = when {
+                channelId == "all" -> peerMap.keys.toList()
+                channelId.startsWith("group_") -> groupMap[channelId]?.members ?: emptyList()
+                else -> listOf(channelId)
+            }
+            for (ip in targets) {
+                if (ip != _localIp.value) sendTcpFrameWithRetry(ip, enc)
+            }
+        }
+        return true
+    }
+
+    private fun applyEditMessage(channelId: String, msgId: String, newContent: String) {
+        _messages.update { current ->
+            val list = current[channelId] ?: return@update current
+            var changed = false
+            val updated = list.map { m ->
+                if (m.id == msgId) {
+                    changed = true
+                    m.copy(content = newContent, isEdited = true)
+                } else m
+            }
+            if (!changed) current else current.toMutableMap().apply { put(channelId, updated) }
+        }
+        saveChatHistory()
+    }
+
+    fun sendPinMessage(groupId: String, msgId: String, text: String): Boolean {
+        val grp = groupMap[groupId] ?: return false
+        if (!isGroupCreator(groupId)) return false
+        val pinSender = if (msgId.isNotBlank() && text.isNotBlank()) username else ""
+        applyPinMessage(groupId, msgId, text, pinSender)
+        scope.launch {
+            val enc = crypto.encryptJson(JSONObject().apply {
+                put("type", "PIN_MSG")
+                put("group_id", groupId)
+                put("msg_id", msgId)
+                put("text", text)
+                put("sender", pinSender)
+                put("timestamp", System.currentTimeMillis() / 1000.0)
+            })
+            for (ip in grp.members) {
+                if (ip != _localIp.value) sendTcpFrameWithRetry(ip, enc)
+            }
+        }
+        return true
+    }
+
+    private fun applyPinMessage(groupId: String, msgId: String, text: String, sender: String) {
+        val grp = groupMap[groupId] ?: return
+        groupMap[groupId] = if (msgId.isNotBlank() && text.isNotBlank()) {
+            grp.copy(pinnedMsgId = msgId, pinnedText = text.take(180), pinnedSender = sender.ifBlank { "Admin" })
+        } else {
+            grp.copy(pinnedMsgId = null, pinnedText = null, pinnedSender = null)
+        }
+        saveGroups()
+        emitGroups()
+    }
+
+    fun sendBroadcastAck(alertKey: String) {
+        if (alertKey.isBlank()) return
+        _messages.update { current ->
+            val list = current["all"] ?: return@update current
+            val updated = list.map { m ->
+                if (m.isPriority && (m.id == alertKey || m.content.take(40) == alertKey.take(40))) {
+                    m.copy(selfConfirmed = true)
+                } else m
+            }
+            current.toMutableMap().apply { put("all", updated) }
+        }
+        saveChatHistory()
+        scope.launch {
+            val enc = crypto.encryptJson(JSONObject().apply {
+                put("type", "BROADCAST_ACK")
+                put("alert_key", alertKey)
+                put("sender", username)
+                put("desk", desk)
+                put("timestamp", System.currentTimeMillis() / 1000.0)
+            })
+            for (ip in peerMap.keys.toList()) {
+                if (ip != _localIp.value) sendTcpFrameWithRetry(ip, enc)
+            }
+        }
+    }
+
+    private fun applyBroadcastAck(alertKey: String, ackUser: String, ackDesk: String) {
+        val label = if (ackDesk.isNotBlank()) "$ackUser ($ackDesk)" else ackUser
+        _messages.update { current ->
+            val list = current["all"] ?: return@update current
+            var changed = false
+            val updated = list.map { m ->
+                if (m.isPriority && (m.id == alertKey || m.content.take(40) == alertKey.take(40))) {
+                    if (!m.confirmedBy.contains(label)) {
+                        changed = true
+                        m.copy(confirmedBy = m.confirmedBy + label)
+                    } else m
+                } else m
+            }
+            if (!changed) current else current.toMutableMap().apply { put("all", updated) }
+        }
+        saveChatHistory()
+    }
+
+    fun testLanHealth(): String {
+        val count = peerMap.size
+        val ip = _localIp.value
+        val extra = _settings.value.extraSubnets.trim()
+        return if (count > 0) {
+            "Healthy — connected to $count peer(s) from $ip."
+        } else {
+            "No peers detected yet from $ip. Check: (1) Same Wi-Fi/subnet, (2) Guest/AP isolation is OFF, (3) Windows Firewall allows UDP 37020 / TCP 37021, (4) Matching passphrase" +
+                if (extra.isNotBlank()) " (Extra subnets: $extra)." else "."
+        }
+    }
+
     fun createGroup(name: String, memberIps: List<String>) {
         val cleanName = name.trim().ifEmpty { "Team Group" }
         val gid = "group_${UUID.randomUUID().toString().take(8)}"
         val allMembers = (memberIps + _localIp.value).distinct()
-        val grp = GroupChannel(id = gid, name = cleanName, members = allMembers)
+        val grp = GroupChannel(
+            id = gid,
+            name = cleanName,
+            members = allMembers,
+            creatorIp = _localIp.value,
+            creatorName = username
+        )
         groupMap[gid] = grp
         saveGroups()
         emitGroups()
@@ -783,22 +930,79 @@ class LanEngine(private val context: Context) {
         }
     }
 
-    fun sendChatMessage(channelId: String, text: String) {
+    fun sendReaction(channelId: String, msgId: String, emoji: String) {
+        if (msgId.isBlank() || emoji.isBlank()) return
+        applyReaction(channelId, msgId, emoji, username)
+        scope.launch {
+            val enc = crypto.encryptJson(JSONObject().apply {
+                put("type", "REACT_MSG")
+                put("channel_id", channelId)
+                put("msg_id", msgId)
+                put("emoji", emoji)
+                put("sender", username)
+                put("timestamp", System.currentTimeMillis() / 1000.0)
+            })
+            val targets = when {
+                channelId == "all" -> peerMap.keys.toList()
+                channelId.startsWith("group_") -> groupMap[channelId]?.members ?: emptyList()
+                else -> listOf(channelId)
+            }
+            for (ip in targets) {
+                if (ip != _localIp.value) sendTcpFrameWithRetry(ip, enc)
+            }
+        }
+    }
+
+    private fun applyReaction(channelId: String, msgId: String, emoji: String, user: String) {
+        val cleanUser = user.ifBlank { "Colleague" }
+        _messages.update { current ->
+            val list = current[channelId] ?: return@update current
+            var changed = false
+            val updated = list.map { m ->
+                if (m.id == msgId) {
+                    changed = true
+                    val reacts = m.reactions.toMutableMap()
+                    val users = (reacts[emoji] ?: emptyList()).toMutableList()
+                    if (users.contains(cleanUser)) users.remove(cleanUser) else users.add(cleanUser)
+                    if (users.isEmpty()) reacts.remove(emoji) else reacts[emoji] = users
+                    m.copy(reactions = reacts)
+                } else m
+            }
+            if (!changed) current else current.toMutableMap().apply { put(channelId, updated) }
+        }
+        saveChatHistory()
+    }
+
+    fun sendChatMessage(channelId: String, text: String, replyTo: ChatMessage? = null) {
         val clean = text.trim()
         if (clean.isEmpty()) return
 
         val isBroadcast = (channelId == "all")
         val group = groupMap[channelId]
         val tsSec = System.currentTimeMillis() / 1000.0
+        val msgId = UUID.randomUUID().toString()
+        val replySender = replyTo?.let { if (it.isMe) username else it.sender }
+        val replyText = replyTo?.content?.take(120)
         val msg = ChatMessage(
+            id = msgId,
             channelId = channelId,
             sender = username,
             content = clean,
             timestampMs = System.currentTimeMillis(),
             isMe = true,
-            isBroadcast = isBroadcast
+            isBroadcast = isBroadcast,
+            replyToSender = replySender,
+            replyToText = replyText
         )
         appendMessage(channelId, msg)
+
+        val replyJson = if (replyTo != null && replySender != null && replyText != null) {
+            JSONObject().apply {
+                put("id", replyTo.id)
+                put("sender", replySender)
+                put("text", replyText)
+            }
+        } else null
 
         scope.launch {
             if (group != null) {
@@ -809,7 +1013,9 @@ class LanEngine(private val context: Context) {
                     put("sender", username)
                     put("desk", desk)
                     put("content", clean)
+                    put("msg_id", msgId)
                     put("timestamp", tsSec)
+                    if (replyJson != null) put("reply_to", replyJson)
                 })
                 for (ip in group.members) {
                     if (ip != _localIp.value) sendTcpFrameWithRetry(ip, enc)
@@ -822,8 +1028,10 @@ class LanEngine(private val context: Context) {
                 put("sender", username)
                 put("desk", desk)
                 put("content", clean)
+                put("msg_id", msgId)
                 put("timestamp", tsSec)
                 if (isBroadcast) put("channel", "all")
+                if (replyJson != null) put("reply_to", replyJson)
             }
             val encrypted = crypto.encryptJson(payloadJson)
 
@@ -891,12 +1099,12 @@ class LanEngine(private val context: Context) {
                     sock.connect(InetSocketAddress(channelId, TCP_PORT), 6000)
                     sock.soTimeout = 95_000
                     runCatching {
-                        sock.sendBufferSize = 4 * 1024 * 1024
-                        sock.receiveBufferSize = 4 * 1024 * 1024
+                        sock.sendBufferSize = 8 * 1024 * 1024
+                        sock.receiveBufferSize = 8 * 1024 * 1024
                         sock.tcpNoDelay = true
                     }
-                    val dout = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 524_288))
-                    val din = DataInputStream(java.io.BufferedInputStream(sock.getInputStream(), 524_288))
+                    val dout = DataOutputStream(BufferedOutputStream(sock.getOutputStream(), 1_048_576))
+                    val din = DataInputStream(java.io.BufferedInputStream(sock.getInputStream(), 1_048_576))
 
                     val offerPayload = crypto.encryptJson(JSONObject().apply {
                         put("type", "FILE_OFFER")
@@ -919,11 +1127,20 @@ class LanEngine(private val context: Context) {
                     }
 
                     sock.soTimeout = 0
-                    var sentBytes = 0L
-                    val buf = ByteArray(4 * 1024 * 1024)
+                    val resumeOffset = resp.optLong("offset", 0L).let { if (it in 1 until fileSize) it else 0L }
+                    var sentBytes = resumeOffset
+                    val buf = ByteArray(2 * 1024 * 1024)
                     val startMs = System.currentTimeMillis()
                     var lastUiMs = 0L
                     cr.openInputStream(uri)?.use { input ->
+                        if (resumeOffset > 0L) {
+                            var skipped = 0L
+                            while (skipped < resumeOffset) {
+                                val s = input.skip(resumeOffset - skipped)
+                                if (s <= 0L) break
+                                skipped += s
+                            }
+                        }
                         while (true) {
                             if (fileTransferCancelled.get()) {
                                 _fileTransfer.value = FileTransferState()
@@ -940,7 +1157,7 @@ class LanEngine(private val context: Context) {
                             if (nowMs - lastUiMs >= 250L || (fileSize > 0 && sentBytes >= fileSize)) {
                                 lastUiMs = nowMs
                                 val elapsedSec = maxOf(0.1, (nowMs - startMs) / 1000.0)
-                                val mbps = (sentBytes / (1024.0 * 1024.0)) / elapsedSec
+                                val mbps = ((sentBytes - resumeOffset) / (1024.0 * 1024.0)) / elapsedSec
                                 val eta = if (fileSize > sentBytes && mbps > 0.01) ((fileSize - sentBytes) / (1024.0 * 1024.0) / mbps).toLong() else 0L
                                 _fileTransfer.value = FileTransferState(
                                     active = true,
@@ -1914,11 +2131,15 @@ class LanEngine(private val context: Context) {
             current + (channelId to list)
         }
         saveChatHistory()
-        if (!msg.isMe && activeChannelId != channelId) {
+        if (!msg.isMe && activeChannelId != channelId && !_settings.value.dndEnabled) {
             _unreadCounts.update { current ->
                 current + (channelId to ((current[channelId] ?: 0) + 1))
             }
             onNotifyMessage?.invoke(channelId, msg.sender, msg.content)
+        } else if (!msg.isMe && activeChannelId != channelId) {
+            _unreadCounts.update { current ->
+                current + (channelId to ((current[channelId] ?: 0) + 1))
+            }
         }
     }
 
@@ -1938,6 +2159,19 @@ class LanEngine(private val context: Context) {
                         put("msgType", m.msgType)
                         if (m.filePath != null) put("filePath", m.filePath)
                         put("fileSizeBytes", m.fileSizeBytes)
+                        if (!m.replyToSender.isNullOrBlank()) put("replyToSender", m.replyToSender)
+                        if (!m.replyToText.isNullOrBlank()) put("replyToText", m.replyToText)
+                        put("isEdited", m.isEdited)
+                        put("isPriority", m.isPriority)
+                        put("selfConfirmed", m.selfConfirmed)
+                        if (m.confirmedBy.isNotEmpty()) put("confirmedBy", JSONArray(m.confirmedBy))
+                        if (m.reactions.isNotEmpty()) {
+                            val rObj = JSONObject()
+                            for ((emo, users) in m.reactions) {
+                                rObj.put(emo, JSONArray(users))
+                            }
+                            put("reactions", rObj)
+                        }
                     })
                 }
                 root.put(ch, arr)
@@ -1958,6 +2192,16 @@ class LanEngine(private val context: Context) {
                 val list = mutableListOf<ChatMessage>()
                 for (i in 0 until arr.length()) {
                     val o = arr.getJSONObject(i)
+                    val reactsMap = mutableMapOf<String, List<String>>()
+                    o.optJSONObject("reactions")?.let { rObj ->
+                        val rKeys = rObj.keys()
+                        while (rKeys.hasNext()) {
+                            val emo = rKeys.next()
+                            val uArr = rObj.optJSONArray(emo) ?: JSONArray()
+                            val uList = (0 until uArr.length()).map { uArr.optString(it) }.filter { it.isNotBlank() }
+                            if (uList.isNotEmpty()) reactsMap[emo] = uList
+                        }
+                    }
                     list.add(
                         ChatMessage(
                             id = o.optString("id"),
@@ -1969,7 +2213,16 @@ class LanEngine(private val context: Context) {
                             isBroadcast = o.optBoolean("isBroadcast"),
                             msgType = o.optString("msgType", "text"),
                             filePath = o.optString("filePath", "").ifBlank { null },
-                            fileSizeBytes = o.optLong("fileSizeBytes", 0L)
+                            fileSizeBytes = o.optLong("fileSizeBytes", 0L),
+                            replyToSender = o.optString("replyToSender", "").ifBlank { null },
+                            replyToText = o.optString("replyToText", "").ifBlank { null },
+                            reactions = reactsMap,
+                            isEdited = o.optBoolean("isEdited", false),
+                            isPriority = o.optBoolean("isPriority", false),
+                            selfConfirmed = o.optBoolean("selfConfirmed", false),
+                            confirmedBy = (o.optJSONArray("confirmedBy") ?: JSONArray()).let { a ->
+                                (0 until a.length()).mapNotNull { idx -> a.optString(idx).takeIf { s -> s.isNotBlank() } }
+                            }
                         )
                     )
                 }
@@ -1989,6 +2242,11 @@ class LanEngine(private val context: Context) {
                     put("id", g.id)
                     put("name", g.name)
                     put("members", JSONArray(g.members))
+                    put("creatorIp", g.creatorIp)
+                    put("creatorName", g.creatorName)
+                    if (!g.pinnedMsgId.isNullOrBlank()) put("pinnedMsgId", g.pinnedMsgId)
+                    if (!g.pinnedText.isNullOrBlank()) put("pinnedText", g.pinnedText)
+                    if (!g.pinnedSender.isNullOrBlank()) put("pinnedSender", g.pinnedSender)
                 })
             }
             prefs.edit().putString(GROUPS_KEY, arr.toString()).apply()
@@ -2005,7 +2263,16 @@ class LanEngine(private val context: Context) {
                 val name = o.optString("name")
                 val mArr = o.optJSONArray("members") ?: JSONArray()
                 val members = (0 until mArr.length()).map { mArr.getString(it) }
-                if (id.isNotBlank()) groupMap[id] = GroupChannel(id, name, members)
+                if (id.isNotBlank()) groupMap[id] = GroupChannel(
+                    id = id,
+                    name = name,
+                    members = members,
+                    creatorIp = o.optString("creatorIp", ""),
+                    creatorName = o.optString("creatorName", ""),
+                    pinnedMsgId = o.optString("pinnedMsgId", "").ifBlank { null },
+                    pinnedText = o.optString("pinnedText", "").ifBlank { null },
+                    pinnedSender = o.optString("pinnedSender", "").ifBlank { null }
+                )
             }
             emitGroups()
         } catch (_: Exception) {}
@@ -2163,16 +2430,22 @@ class LanEngine(private val context: Context) {
                         if (mType == "BROADCAST" || mType == "CHAT") {
                             val sName = dec.optString("sender", "Colleague")
                             val content = dec.optString("content", "")
+                            val mid = dec.optString("msg_id", "").ifBlank { UUID.randomUUID().toString() }
+                            val rObj = dec.optJSONObject("reply_to")
                             if (sName != username) {
                                 val ch = if (mType == "BROADCAST") "all" else senderIp
                                 appendMessage(
                                     ch,
                                     ChatMessage(
+                                        id = mid,
                                         channelId = ch,
                                         sender = sName,
                                         content = content,
                                         isMe = false,
-                                        isBroadcast = (mType == "BROADCAST")
+                                        isBroadcast = (mType == "BROADCAST"),
+                                        isPriority = dec.optBoolean("is_priority", false),
+                                        replyToSender = rObj?.optString("sender")?.ifBlank { null },
+                                        replyToText = rObj?.optString("text")?.ifBlank { null }
                                     )
                                 )
                             }
@@ -2245,8 +2518,23 @@ class LanEngine(private val context: Context) {
                     val ch = if (isBcast) "all" else senderIp
                     val sName = msg.optString("sender", "Colleague")
                     val content = msg.optString("content", "")
+                    val mid = msg.optString("msg_id", "").ifBlank { UUID.randomUUID().toString() }
+                    val rObj = msg.optJSONObject("reply_to")
                     if (!(isBcast && sName == username)) {
-                        appendMessage(ch, ChatMessage(channelId = ch, sender = sName, content = content, isMe = false, isBroadcast = isBcast))
+                        appendMessage(
+                            ch,
+                            ChatMessage(
+                                id = mid,
+                                channelId = ch,
+                                sender = sName,
+                                content = content,
+                                isMe = false,
+                                isBroadcast = isBcast,
+                                isPriority = msg.optBoolean("is_priority", false),
+                                replyToSender = rObj?.optString("sender")?.ifBlank { null },
+                                replyToText = rObj?.optString("text")?.ifBlank { null }
+                            )
+                        )
                     }
                     writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACK")))
                 }
@@ -2288,11 +2576,53 @@ class LanEngine(private val context: Context) {
                     }
                     writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACK")))
                 }
+                "REACT_MSG" -> {
+                    val rawCh = msg.optString("channel_id")
+                    val ch = if (rawCh.startsWith("group_") || rawCh == "all") rawCh else senderIp
+                    val mid = msg.optString("msg_id")
+                    val emo = msg.optString("emoji")
+                    val sName = msg.optString("sender", "Colleague")
+                    if (mid.isNotBlank() && emo.isNotBlank()) {
+                        applyReaction(ch, mid, emo, sName)
+                    }
+                    writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACK")))
+                }
+                "EDIT_MSG" -> {
+                    val rawCh = msg.optString("channel_id")
+                    val ch = if (rawCh.startsWith("group_") || rawCh == "all") rawCh else senderIp
+                    val mid = msg.optString("msg_id")
+                    val newContent = msg.optString("content", "")
+                    if (mid.isNotBlank() && newContent.isNotBlank()) {
+                        applyEditMessage(ch, mid, newContent)
+                    }
+                    writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACK")))
+                }
+                "PIN_MSG" -> {
+                    val gid = msg.optString("group_id")
+                    val mid = msg.optString("msg_id")
+                    val txt = msg.optString("text", "")
+                    val snd = msg.optString("sender", "Admin")
+                    if (gid.isNotBlank()) {
+                        applyPinMessage(gid, mid, txt, snd)
+                    }
+                    writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACK")))
+                }
+                "BROADCAST_ACK" -> {
+                    val aKey = msg.optString("alert_key")
+                    val ackUser = msg.optString("sender", "Colleague")
+                    val ackDesk = msg.optString("desk", "")
+                    if (aKey.isNotBlank()) {
+                        applyBroadcastAck(aKey, ackUser, ackDesk)
+                    }
+                    writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACK")))
+                }
                 "GROUP_MSG" -> {
                     val gid = msg.optString("group_id")
                     val gname = msg.optString("group_name", "Team Group")
                     val sName = msg.optString("sender", "Colleague")
                     val content = msg.optString("content", "")
+                    val mid = msg.optString("msg_id", "").ifBlank { UUID.randomUUID().toString() }
+                    val rObj = msg.optJSONObject("reply_to")
                     if (gid.isNotBlank()) {
                         if (!groupMap.containsKey(gid)) {
                             groupMap[gid] = GroupChannel(gid, gname, listOf(senderIp, _localIp.value))
@@ -2300,7 +2630,18 @@ class LanEngine(private val context: Context) {
                             emitGroups()
                         }
                         if (sName != username) {
-                            appendMessage(gid, ChatMessage(channelId = gid, sender = sName, content = content, isMe = false))
+                            appendMessage(
+                                gid,
+                                ChatMessage(
+                                    id = mid,
+                                    channelId = gid,
+                                    sender = sName,
+                                    content = content,
+                                    isMe = false,
+                                    replyToSender = rObj?.optString("sender")?.ifBlank { null },
+                                    replyToText = rObj?.optString("text")?.ifBlank { null }
+                                )
+                            )
                         }
                     }
                     writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACK")))
@@ -2387,11 +2728,18 @@ class LanEngine(private val context: Context) {
                                 savedPathOrUri = dlUri.toString()
                             }
                         }
+                        var resumeOffset = 0L
+                        var partFile: File? = null
+                        var finalFile: File? = null
                         if (outStream == null) {
                             val dir = File(context.filesDir, "received_files").apply { mkdirs() }
-                            val out = File(dir, fname)
-                            outStream = out.outputStream()
-                            savedPathOrUri = out.absolutePath
+                            finalFile = File(dir, fname)
+                            partFile = File(dir, "$fname.part")
+                            if (partFile.exists() && partFile.length() in 1 until fsize) {
+                                resumeOffset = partFile.length()
+                            }
+                            outStream = java.io.FileOutputStream(partFile, resumeOffset > 0L)
+                            savedPathOrUri = finalFile.absolutePath
                         }
 
                         sock.soTimeout = 0
@@ -2400,10 +2748,11 @@ class LanEngine(private val context: Context) {
                             sock.sendBufferSize = 4 * 1024 * 1024
                             sock.tcpNoDelay = true
                         }
-                        writeFrame(dout, crypto.encryptJson(JSONObject().put("status", "ACCEPTED")))
+                        val acceptResp = JSONObject().put("status", "ACCEPTED").put("offset", resumeOffset)
+                        writeFrame(dout, crypto.encryptJson(acceptResp))
                         val pm = context.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
                         val recvWake = pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "AeroLAN::FileRecv")?.apply { acquire(30 * 60 * 1000L) }
-                        var totalBytes = 0L
+                        var totalBytes = resumeOffset
                         val rxStartMs = System.currentTimeMillis()
                         var rxLastUiMs = 0L
                         _fileTransfer.value = FileTransferState(
@@ -2411,7 +2760,7 @@ class LanEngine(private val context: Context) {
                             channelId = senderIp,
                             filename = fname,
                             isSending = false,
-                            bytesDone = 0L,
+                            bytesDone = resumeOffset,
                             totalBytes = fsize
                         )
                         try {
@@ -2448,8 +2797,13 @@ class LanEngine(private val context: Context) {
                             _fileTransfer.value = FileTransferState()
                         }
                         if (fsize > 0L && totalBytes < fsize) {
-                            appendMessage(senderIp, ChatMessage(channelId = senderIp, sender = "System", content = "❌ Incomplete file received ($fname): $totalBytes / $fsize bytes", isMe = false, msgType = "system"))
+                            val note = if (partFile != null) " (saved .part for resume)" else ""
+                            appendMessage(senderIp, ChatMessage(channelId = senderIp, sender = "System", content = "❌ Incomplete file received ($fname): $totalBytes / $fsize bytes$note", isMe = false, msgType = "system"))
                         } else {
+                            if (partFile != null && finalFile != null && partFile.exists()) {
+                                if (finalFile.exists()) finalFile.delete()
+                                partFile.renameTo(finalFile)
+                            }
                             val sizeStr = if (totalBytes >= 1024L * 1024L) String.format(Locale.US, "%.1f MB", totalBytes / (1024.0 * 1024.0)) else "${maxOf(1L, totalBytes / 1024L)} KB"
                             appendMessage(
                                 senderIp,
@@ -2677,6 +3031,10 @@ class LanEngine(private val context: Context) {
         val parts = ip.split(".")
         if (parts.size == 4) {
             targets.add("${parts[0]}.${parts[1]}.${parts[2]}.255")
+        }
+        val extra = _settings.value.extraSubnets
+        if (extra.isNotBlank()) {
+            extra.split(",").map { it.trim() }.filter { it.isNotBlank() }.forEach { targets.add(it) }
         }
         return targets.toList()
     }
